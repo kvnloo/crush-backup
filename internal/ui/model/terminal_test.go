@@ -13,6 +13,7 @@ import (
 	"github.com/charmbracelet/crush/internal/config"
 	"github.com/charmbracelet/crush/internal/message"
 	"github.com/charmbracelet/crush/internal/pubsub"
+	"github.com/charmbracelet/crush/internal/scheduler"
 	"github.com/charmbracelet/crush/internal/session"
 	"github.com/charmbracelet/crush/internal/shell"
 	"github.com/charmbracelet/crush/internal/terminal"
@@ -75,6 +76,8 @@ type terminalTestWorkspace struct {
 	published  []pubsub.Event[message.Message]
 	workingDir string
 }
+
+func (*terminalTestWorkspace) AgentListCronTasks(string) []scheduler.Task { return nil }
 
 type shellCommandRecord struct {
 	command  string

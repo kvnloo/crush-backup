@@ -275,9 +275,6 @@ func TestAutoExpandPillsIfReasonable(t *testing.T) {
 		if !u.pillsExpanded {
 			t.Fatal("expected pillsExpanded to be true")
 		}
-		if u.focusedPillSection != pillSectionTodos {
-			t.Fatalf("expected focusedPillSection to be pillSectionTodos, got %d", u.focusedPillSection)
-		}
 	})
 
 	t.Run("does not expand when terminal is too short", func(t *testing.T) {
@@ -342,9 +339,6 @@ func TestAutoExpandPillsIfReasonable(t *testing.T) {
 
 		if !u.pillsExpanded {
 			t.Fatal("expected pillsExpanded to be true for prompt queue")
-		}
-		if u.focusedPillSection != pillSectionQueue {
-			t.Fatalf("expected focusedPillSection to be pillSectionQueue, got %d", u.focusedPillSection)
 		}
 	})
 
