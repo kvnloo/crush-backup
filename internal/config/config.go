@@ -1381,6 +1381,7 @@ func allToolNames() []string {
 		"job_output",
 		"job_kill",
 		"job_list",
+		"terminal",
 		"download",
 		"edit",
 		"multiedit",
