@@ -604,7 +604,7 @@ interactions:
     proto: HTTP/1.1
     proto_major: 1
     proto_minor: 1
-    content_length: 36901
+    content_length: 36940
     host: ""
     body: "{\"messages\":[{\"content\":\"You are Crush, a powerful AI Assistant that
       runs in the CLI.\\n\\n<critical_rules>\\nThese rules override everything else.
@@ -854,7 +854,7 @@ interactions:
       and tell me if it contains the word 'John Doe'\",\"role\":\"user\"},{\"tool_calls\":[{\"id\":\"chatcmpl-tool-5eb5fdd3a2824672890ac1a484ca64c7\",\"function\":{\"arguments\":\"{\\\"format\\\":
       \\\"text\\\", \\\"url\\\": \\\"https://example-files.online-convert.com/website/html/example.html\\\"}\",\"name\":\"fetch\"},\"type\":\"function\"}],\"role\":\"assistant\",\"reasoning_content\":\"Simple
       fetch task.\"},{\"content\":\"HTML test file Purpose: Provide example of this
-      file type Document file type: HTML Version: 1.0 Remark:\",\"tool_call_id\":\"chatcmpl-tool-5eb5fdd3a2824672890ac1a484ca64c7\",\"role\":\"tool\"}],\"model\":\"prism-flash\",\"max_tokens\":10000,\"stream_options\":{\"include_usage\":true},\"tool_choice\":\"auto\",\"tools\":[{\"function\":{\"name\":\"bash\",\"strict\":false,\"description\":\"Execute
+      file type Document file type: HTML Version: 1.0 Remark:\\n\\n[Content truncated to 102400 bytes]\",\"tool_call_id\":\"chatcmpl-tool-5eb5fdd3a2824672890ac1a484ca64c7\",\"role\":\"tool\"}],\"model\":\"prism-flash\",\"max_tokens\":10000,\"stream_options\":{\"include_usage\":true},\"tool_choice\":\"auto\",\"tools\":[{\"function\":{\"name\":\"bash\",\"strict\":false,\"description\":\"Execute
       shell commands; long-running commands automatically move to background and return
       a shell ID.\\n\\n<cross_platform>\\nUses mvdan/sh interpreter (Bash-compatible
       on all platforms including Windows).\\nAlways use forward slashes for paths:
@@ -1187,7 +1187,7 @@ interactions:
     proto: HTTP/1.1
     proto_major: 1
     proto_minor: 1
-    content_length: 37555
+    content_length: 37633
     host: ""
     body: "{\"messages\":[{\"content\":\"You are Crush, a powerful AI Assistant that
       runs in the CLI.\\n\\n<critical_rules>\\nThese rules override everything else.
@@ -1437,12 +1437,12 @@ interactions:
       and tell me if it contains the word 'John Doe'\",\"role\":\"user\"},{\"tool_calls\":[{\"id\":\"chatcmpl-tool-5eb5fdd3a2824672890ac1a484ca64c7\",\"function\":{\"arguments\":\"{\\\"format\\\":
       \\\"text\\\", \\\"url\\\": \\\"https://example-files.online-convert.com/website/html/example.html\\\"}\",\"name\":\"fetch\"},\"type\":\"function\"}],\"role\":\"assistant\",\"reasoning_content\":\"Simple
       fetch task.\"},{\"content\":\"HTML test file Purpose: Provide example of this
-      file type Document file type: HTML Version: 1.0 Remark:\",\"tool_call_id\":\"chatcmpl-tool-5eb5fdd3a2824672890ac1a484ca64c7\",\"role\":\"tool\"},{\"tool_calls\":[{\"id\":\"call_9a2263fa5db14b038464e692\",\"function\":{\"arguments\":\"{\\\"format\\\":
+      file type Document file type: HTML Version: 1.0 Remark:\\n\\n[Content truncated to 102400 bytes]\",\"tool_call_id\":\"chatcmpl-tool-5eb5fdd3a2824672890ac1a484ca64c7\",\"role\":\"tool\"},{\"tool_calls\":[{\"id\":\"call_9a2263fa5db14b038464e692\",\"function\":{\"arguments\":\"{\\\"format\\\":
       \\\"html\\\", \\\"url\\\": \\\"https://example-files.online-convert.com/website/html/example.html\\\"}\",\"name\":\"fetch\"},\"type\":\"function\"}],\"role\":\"assistant\",\"reasoning_content\":\"Does
       the text format contain \\\"John Doe\\\"? I can't find it. Just to be safe,
       it might be a good idea to fetch the raw HTML.\"},{\"content\":\"<html>\\n<body>\\n\\n\\n\\t\\t<h1>HTML
       test file</h1>\\n\\n<p>Purpose: Provide example of this file type<br/>\\nDocument
-      file type: HTML<br/>\\nVersion: 1.0<br/>\\nRemark:</p>\\n\\n<p></p>\\n</body>\\n</html>\",\"tool_call_id\":\"call_9a2263fa5db14b038464e692\",\"role\":\"tool\"}],\"model\":\"prism-flash\",\"max_tokens\":10000,\"stream_options\":{\"include_usage\":true},\"tool_choice\":\"auto\",\"tools\":[{\"function\":{\"name\":\"bash\",\"strict\":false,\"description\":\"Execute
+      file type: HTML<br/>\\nVersion: 1.0<br/>\\nRemark:</p>\\n\\n<p></p>\\n</body>\\n</html>\\n\\n[Content truncated to 102400 bytes]\",\"tool_call_id\":\"call_9a2263fa5db14b038464e692\",\"role\":\"tool\"}],\"model\":\"prism-flash\",\"max_tokens\":10000,\"stream_options\":{\"include_usage\":true},\"tool_choice\":\"auto\",\"tools\":[{\"function\":{\"name\":\"bash\",\"strict\":false,\"description\":\"Execute
       shell commands; long-running commands automatically move to background and return
       a shell ID.\\n\\n<cross_platform>\\nUses mvdan/sh interpreter (Bash-compatible
       on all platforms including Windows).\\nAlways use forward slashes for paths:
