@@ -1804,18 +1804,18 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 		switch m.state {
 		case uiChat:
-			// Edge-scroll only while dragging, never on hover, and not
-			// when an inline editor is active, to prevent accidental
-			// scrolling while hovering over question forms or other
-			// inline components.
-			if msg.Button != tea.MouseNone && (m.activeInline == nil || m.focus != uiFocusEditor) {
-				if msg.Y <= 0 {
+			// Edge-scroll only while dragging a chat selection, never on
+			// hover, and not when an inline editor is active, to prevent
+			// accidental scrolling while hovering over question forms or
+			// other inline components.
+			if m.chat.mouseDown && (m.activeInline == nil || m.focus != uiFocusEditor) {
+				if msg.Y <= m.layout.main.Min.Y {
 					m.chat.ScrollBy(-1)
 					if !m.chat.SelectedItemInView() {
 						m.chat.SelectPrev()
 						m.chat.ScrollToSelected()
 					}
-				} else if msg.Y >= m.chat.Height()-1 {
+				} else if msg.Y >= m.layout.main.Max.Y-1 {
 					m.chat.ScrollBy(1)
 					if !m.chat.SelectedItemInView() {
 						m.chat.SelectNext()
