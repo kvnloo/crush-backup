@@ -533,6 +533,10 @@ type UI struct {
 	sidebarOffset           int  // current scroll offset in lines
 	sidebarScrollable       bool // true when sidebar content exceeds available height
 	sidebarScrollbarVisible bool
+	sidebarScrollbarNearby  bool
+	sidebarScrollbarMouse   common.ScrollbarInteraction
+	sidebarScrollbarArea    image.Rectangle
+	sidebarScrollbarArmed   int
 	sidebarScrollbarSeq     int    // sequence number for auto-hide timer
 	sidebarMaxOffsetVal     int    // max scroll offset, computed in updateSidebarScrollState
 	sidebarContent          string // cached rendered sidebar content
@@ -1186,6 +1190,7 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case tea.BlurMsg:
 		m.notifyWindowFocused = false
 		m.chat.clearScrollbarInteraction()
+		m.clearSidebarScrollbarInteraction()
 	case dialog.CollapseInlineMsg:
 		m.focusActiveInline(uiFocusMain)
 	case pubsub.Event[notify.Notification]:
@@ -1255,6 +1260,7 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.setState(uiChat, m.focus)
 		m.session = msg.session
 		m.sidebarOffset = 0
+		m.clearSidebarScrollbarInteraction()
 		m.sessionFiles = msg.files
 
 		// The interactive terminal belongs to the chat session it was opened
@@ -1637,6 +1643,7 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 	case tea.WindowSizeMsg:
 		m.width, m.height = msg.Width, msg.Height
+		m.clearSidebarScrollbarInteraction()
 		// Suppress the chat's full-height scan during the resize so a drag
 		// only reflows visible items; it settles (and recomputes) shortly
 		// after the last resize event.
@@ -1682,7 +1689,7 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if m.completionsOpen && !image.Pt(msg.X, msg.Y).In(m.textareaArea()) {
 			m.closeCompletions()
 		}
-		if m.handleChatScrollbar(msg) {
+		if m.handleScrollbarMouse(msg) {
 			break
 		}
 
@@ -1765,11 +1772,11 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		// Pass mouse events to the docked terminal when they land in its
 		// panel; everything else goes to the view behind it. A scrollbar
 		// drag keeps the pointer it captured.
-		if !m.chat.scrollbarMouse.Dragging() && m.terminalTakesMouse(image.Pt(msg.X, msg.Y), false) {
+		if !m.scrollbarDragging() && m.terminalTakesMouse(image.Pt(msg.X, msg.Y), false) {
 			return m, tea.Batch(append(cmds, m.handleTerminalMsg(msg))...)
 		}
 
-		if m.handleChatScrollbar(msg) {
+		if m.handleScrollbarMouse(msg) {
 			m.markScrollOnly()
 			break
 		}
@@ -1841,11 +1848,11 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		// Pass mouse events to the docked terminal when they land in its
 		// panel; everything else goes to the view behind it. A scrollbar
 		// drag keeps the pointer it captured.
-		if !m.chat.scrollbarMouse.Dragging() && m.terminalTakesMouse(image.Pt(msg.X, msg.Y), false) {
+		if !m.scrollbarDragging() && m.terminalTakesMouse(image.Pt(msg.X, msg.Y), false) {
 			return m, tea.Batch(append(cmds, m.handleTerminalMsg(msg))...)
 		}
 
-		if m.handleChatScrollbar(msg) {
+		if m.handleScrollbarMouse(msg) {
 			break
 		}
 
@@ -1920,7 +1927,6 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					m.sidebarOffset = max(0, min(m.sidebarOffset+lines, m.sidebarMaxOffsetVal))
 					m.sidebarScrollbarSeq++
 					m.sidebarScrollbarVisible = true
-					cmds = append(cmds, sidebarScrollbarHideCmd(m.sidebarScrollbarSeq))
 				}
 				break
 			}
@@ -1956,8 +1962,9 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 		}
 	case sidebarScrollbarHideMsg:
-		if msg.seq == m.sidebarScrollbarSeq && m.focus != uiFocusSidebar {
+		if msg.seq == m.sidebarScrollbarSeq && m.focus != uiFocusSidebar && !m.sidebarScrollbarNearby && !m.sidebarScrollbarMouse.Dragging() {
 			m.sidebarScrollbarVisible = false
+			m.sidebarScrollbarArmed = 0
 		}
 	case spinner.TickMsg:
 		if m.dialog.HasDialogs() {
@@ -2213,6 +2220,9 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		// from anywhere, so the deadline is armed here instead of being
 		// handed back to each call site to forward.
 		if cmd := m.chat.EnsureScrollbarHide(); cmd != nil {
+			cmds = append(cmds, cmd)
+		}
+		if cmd := m.ensureSidebarScrollbarHide(); cmd != nil {
 			cmds = append(cmds, cmd)
 		}
 	}
@@ -2648,6 +2658,7 @@ func (a clickActivation) repeatedBy(msg tea.MouseClickMsg) bool {
 // the dialog now receives their remaining motion and release.
 func (m *UI) releasePointerBeneathDialog() {
 	m.chat.clearScrollbarInteraction()
+	m.clearSidebarScrollbarInteraction()
 	if m.chat.mouseDown {
 		m.chat.ClearMouse()
 	}
@@ -4707,7 +4718,6 @@ func (m *UI) View() tea.View {
 	if !m.isTransparent {
 		v.BackgroundColor = m.com.Styles.Background
 	}
-	v.MouseMode = mouseMode(m.mouseEnabled, m.activeInline != nil || m.dialog.HandlesHover() || m.state == uiChat && m.chat.scrollbarAvailable())
 	v.ReportFocus = m.caps.ReportFocusEvents
 	v.WindowTitle = "crush " + home.Short(m.com.Workspace.WorkingDir())
 	// The mode menu reads its number keys by where they sit, so it works on
@@ -4747,10 +4757,12 @@ func (m *UI) View() tea.View {
 	return v
 }
 
-// applyTerminalStatus attaches the program status, how to resume Crush, and
-// the terminal progress bar while the agent is busy. Kept outside the frame
-// cache so the randomized progress value stays fresh.
+// applyTerminalStatus attaches mouse reporting, program status, how to
+// resume Crush, and progress. Drawing computes sidebar overflow, so choose
+// mouse reporting afterward. Keep progress outside the frame cache so its
+// randomized value stays fresh.
 func (m *UI) applyTerminalStatus(v *tea.View) {
+	v.MouseMode = mouseMode(m.mouseEnabled, m.activeInline != nil || m.dialog.HandlesHover() || m.state == uiChat && (m.chat.scrollbarAvailable() || m.sidebarScrollbarAvailable()))
 	v.ProgramStatus = m.programStatus()
 	v.ProgramResume = m.programResume()
 	if m.progressBarEnabled && m.sendProgressBar && m.isAgentBusy() {
@@ -8020,6 +8032,7 @@ func (m *UI) newSession() tea.Cmd {
 	m.abandonSessionLoad()
 	m.session = nil
 	m.sidebarOffset = 0
+	m.clearSidebarScrollbarInteraction()
 	m.sessionFiles = nil
 	m.sessionFileReads = nil
 	m.setState(uiLanding, uiFocusEditor)
