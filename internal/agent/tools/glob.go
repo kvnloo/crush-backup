@@ -18,6 +18,7 @@ import (
 	"github.com/charmbracelet/crush/internal/config"
 	"github.com/charmbracelet/crush/internal/filepathext"
 	"github.com/charmbracelet/crush/internal/fsext"
+	"github.com/charmbracelet/crush/internal/permission"
 )
 
 const GlobToolName = "glob"
@@ -50,7 +51,7 @@ type GlobResponseMetadata struct {
 	Truncated     bool `json:"truncated"`
 }
 
-func NewGlobTool(workingDir string, cfg config.ToolGlob) fantasy.AgentTool {
+func NewGlobTool(permissions permission.Service, workingDir string, cfg config.ToolGlob) fantasy.AgentTool {
 	return fantasy.NewAgentTool(
 		GlobToolName,
 		globDescription(),
@@ -59,7 +60,24 @@ func NewGlobTool(workingDir string, cfg config.ToolGlob) fantasy.AgentTool {
 				return fantasy.NewTextErrorResponse("pattern is required"), nil
 			}
 
-			searchPath := cmp.Or(params.Path, workingDir)
+			searchPath := filepathext.SmartJoin(workingDir, cmp.Or(params.Path, workingDir))
+
+			// Check where the walk starts: a pattern like "../../etc/*" leaves searchPath.
+			walkRoot, walkPattern := globWalkRoot(params.Pattern, searchPath)
+			realRoot, ok, err := askIfOutside(ctx, permissions, call, outsideRequest{
+				Path:        walkRoot,
+				WorkingDir:  workingDir,
+				ToolName:    GlobToolName,
+				Action:      "list",
+				Description: "Find files in directory outside working directory",
+				Params:      params,
+			})
+			if err != nil {
+				return fantasy.ToolResponse{}, err
+			}
+			if !ok {
+				return NewPermissionDeniedResponse(), nil
+			}
 
 			// Bound the search so a huge or symlink-heavy root (e.g. $HOME
 			// or a module cache) fails cleanly instead of pinning the CPU
@@ -67,9 +85,12 @@ func NewGlobTool(workingDir string, cfg config.ToolGlob) fantasy.AgentTool {
 			searchCtx, cancel := context.WithTimeout(ctx, cfg.GetTimeout())
 			defer cancel()
 
-			files, truncated, err := globFiles(searchCtx, params.Pattern, searchPath, 100)
+			files, truncated, err := globFiles(searchCtx, walkPattern, realRoot, 100)
 			if err != nil {
 				return fantasy.NewTextErrorResponse(fmt.Sprintf("error finding files: %v", err)), nil
+			}
+			for i, file := range files {
+				files[i] = rebasePath(file, realRoot, walkRoot)
 			}
 
 			var output string
@@ -94,20 +115,8 @@ func NewGlobTool(workingDir string, cfg config.ToolGlob) fantasy.AgentTool {
 	)
 }
 
-func globFiles(ctx context.Context, pattern, searchPath string, limit int) ([]string, bool, error) {
-	// Scope the walk to the pattern's literal directory prefix. A pattern
-	// like "internal/agent/*.go" only needs to walk "internal/agent", so we
-	// start there instead of enumerating the entire tree and filtering.
-	// Patterns that begin with a wildcard (e.g. "**/foo.go") have no prefix
-	// and still walk from searchPath.
-	prefix, rest := filepathext.SplitGlobPrefix(pattern)
-	walkRoot := searchPath
-	walkPattern := pattern
-	if prefix != "" {
-		walkRoot = filepath.Join(searchPath, prefix)
-		walkPattern = rest
-	}
-
+// globFiles matches walkPattern below walkRoot, as split by globWalkRoot.
+func globFiles(ctx context.Context, walkPattern, walkRoot string, limit int) ([]string, bool, error) {
 	cmdRg := getRgCmd(ctx, walkPattern)
 	if cmdRg != nil {
 		cmdRg.Dir = walkRoot
@@ -119,6 +128,15 @@ func globFiles(ctx context.Context, pattern, searchPath string, limit int) ([]st
 	}
 
 	return fsext.GlobGitignoreAwareCtx(ctx, walkPattern, walkRoot, limit)
+}
+
+// globWalkRoot splits off the pattern's literal directory prefix, so a pattern like "internal/agent/*.go" only walks "internal/agent".
+func globWalkRoot(pattern, searchPath string) (string, string) {
+	prefix, rest := filepathext.SplitGlobPrefix(pattern)
+	if prefix == "" {
+		return searchPath, pattern
+	}
+	return filepath.Join(searchPath, prefix), rest
 }
 
 func runRipgrep(cmd *exec.Cmd, searchRoot string, limit int) ([]string, error) {

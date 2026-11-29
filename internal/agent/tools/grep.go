@@ -20,7 +20,9 @@ import (
 	"charm.land/fantasy"
 	"github.com/charmbracelet/crush/internal/config"
 	"github.com/charmbracelet/crush/internal/csync"
+	"github.com/charmbracelet/crush/internal/filepathext"
 	"github.com/charmbracelet/crush/internal/fsext"
+	"github.com/charmbracelet/crush/internal/permission"
 )
 
 // regexCache provides thread-safe caching of compiled regex patterns
@@ -118,7 +120,7 @@ func escapeRegexPattern(pattern string) string {
 	return escaped
 }
 
-func NewGrepTool(workingDir string, config config.ToolGrep) fantasy.AgentTool {
+func NewGrepTool(permissions permission.Service, workingDir string, config config.ToolGrep) fantasy.AgentTool {
 	return fantasy.NewAgentTool(
 		GrepToolName,
 		grepDescription(),
@@ -132,14 +134,33 @@ func NewGrepTool(workingDir string, config config.ToolGrep) fantasy.AgentTool {
 				searchPattern = escapeRegexPattern(params.Pattern)
 			}
 
-			searchPath := cmp.Or(params.Path, workingDir)
+			searchPath := filepathext.SmartJoin(workingDir, cmp.Or(params.Path, workingDir))
+
+			// Symlinks are resolved, so a link inside the working directory that points outside still asks.
+			realPath, ok, err := askIfOutside(ctx, permissions, call, outsideRequest{
+				Path:        searchPath,
+				WorkingDir:  workingDir,
+				ToolName:    GrepToolName,
+				Action:      "read",
+				Description: "Search directory outside working directory",
+				Params:      params,
+			})
+			if err != nil {
+				return fantasy.ToolResponse{}, err
+			}
+			if !ok {
+				return NewPermissionDeniedResponse(), nil
+			}
 
 			searchCtx, cancel := context.WithTimeout(ctx, config.GetTimeout())
 			defer cancel()
 
-			matches, truncated, err := searchFiles(searchCtx, searchPattern, searchPath, params.Include, 100)
+			matches, truncated, err := searchFiles(searchCtx, searchPattern, realPath, params.Include, 100)
 			if err != nil {
 				return fantasy.NewTextErrorResponse(fmt.Sprintf("error searching files: %v", err)), nil
+			}
+			for i := range matches {
+				matches[i].path = rebasePath(matches[i].path, realPath, searchPath)
 			}
 
 			var output strings.Builder
@@ -297,6 +318,11 @@ func searchFilesWithRegex(pattern, rootPath, include string) ([]grepMatch, error
 	err = filepath.Walk(rootPath, func(path string, info os.FileInfo, err error) error {
 		if err != nil {
 			return nil // Skip errors
+		}
+
+		// Like ripgrep, do not follow symlinks below the root out of the tree.
+		if info.Mode()&os.ModeSymlink != 0 && path != rootPath {
+			return nil
 		}
 
 		if info.IsDir() {

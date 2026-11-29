@@ -518,11 +518,13 @@ func setupLocalWorkspace(cmd *cobra.Command, store *config.ConfigStore) (workspa
 	// globals (which the TUI reads via skills.GetLatestStates) in sync
 	// with the manager.
 	discoveryCfg := localSkillsDiscoveryConfig(store)
+	// Pin the physical skills roots once; the manager hands them to the view tool.
+	roots := discoveryCfg.TrustPaths(config.ProjectBoundary(store.WorkingDir()))
 	allSkills, activeSkills, skillStates := skills.DiscoverFromConfig(discoveryCfg)
 	skillsMgr := skills.NewManager(
 		allSkills, activeSkills, skillStates,
 		skills.WithGlobalMirror(),
-		skills.WithResolvedPaths(discoveryCfg.ResolvePaths()),
+		skills.WithResolvedPaths(roots),
 		skills.WithWorkingDir(discoveryCfg.WorkingDir),
 	)
 

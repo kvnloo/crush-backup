@@ -124,17 +124,18 @@ func createNewFile(edit editContext, filePath, content string, call fantasy.Tool
 		content,
 		strings.TrimPrefix(filePath, edit.workingDir),
 	)
+	shown, scope := fsext.PermissionScope(filePath, edit.workingDir)
 	p, err := edit.permissions.Request(
 		edit.ctx,
 		permission.CreatePermissionRequest{
 			SessionID:   sessionID,
-			Path:        fsext.PathOrPrefix(filePath, edit.workingDir),
+			Path:        scope,
 			ToolCallID:  call.ID,
 			ToolName:    EditToolName,
 			Action:      "write",
-			Description: fmt.Sprintf("Create file %s", filePath),
+			Description: fmt.Sprintf("Create file %s", shown),
 			Params: EditPermissionsParams{
-				FilePath:   filePath,
+				FilePath:   shown,
 				OldContent: "",
 				NewContent: content,
 			},
@@ -323,17 +324,18 @@ func deleteContent(edit editContext, filePath, oldString string, replaceAll bool
 		strings.TrimPrefix(filePath, edit.workingDir),
 	)
 
+	shown, scope := fsext.PermissionScope(filePath, edit.workingDir)
 	p, err := edit.permissions.Request(
 		edit.ctx,
 		permission.CreatePermissionRequest{
 			SessionID:   sessionID,
-			Path:        fsext.PathOrPrefix(filePath, edit.workingDir),
+			Path:        scope,
 			ToolCallID:  call.ID,
 			ToolName:    EditToolName,
 			Action:      "write",
-			Description: fmt.Sprintf("Delete content from file %s", filePath),
+			Description: fmt.Sprintf("Delete content from file %s", shown),
 			Params: EditPermissionsParams{
-				FilePath:   filePath,
+				FilePath:   shown,
 				OldContent: oldContent,
 				NewContent: newContent,
 			},
@@ -396,17 +398,18 @@ func replaceContent(edit editContext, filePath, oldString, newString string, rep
 		strings.TrimPrefix(filePath, edit.workingDir),
 	)
 
+	shown, scope := fsext.PermissionScope(filePath, edit.workingDir)
 	p, err := edit.permissions.Request(
 		edit.ctx,
 		permission.CreatePermissionRequest{
 			SessionID:   sessionID,
-			Path:        fsext.PathOrPrefix(filePath, edit.workingDir),
+			Path:        scope,
 			ToolCallID:  call.ID,
 			ToolName:    EditToolName,
 			Action:      "write",
-			Description: fmt.Sprintf("Replace content in file %s", filePath),
+			Description: fmt.Sprintf("Replace content in file %s", shown),
 			Params: EditPermissionsParams{
-				FilePath:   filePath,
+				FilePath:   shown,
 				OldContent: oldContent,
 				NewContent: result,
 			},

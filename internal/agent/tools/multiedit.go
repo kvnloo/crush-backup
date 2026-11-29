@@ -169,22 +169,23 @@ func processMultiEditWithCreation(edit editContext, params MultiEditParams, call
 	// Check permissions
 	_, additions, removals := diff.GenerateDiff("", currentContent, strings.TrimPrefix(params.FilePath, edit.workingDir))
 
+	shown, scope := fsext.PermissionScope(params.FilePath, edit.workingDir)
 	editsApplied := len(params.Edits) - len(failedEdits)
 	var description string
 	if len(failedEdits) > 0 {
-		description = fmt.Sprintf("Create file %s with %d of %d edits (%d failed)", params.FilePath, editsApplied, len(params.Edits), len(failedEdits))
+		description = fmt.Sprintf("Create file %s with %d of %d edits (%d failed)", shown, editsApplied, len(params.Edits), len(failedEdits))
 	} else {
-		description = fmt.Sprintf("Create file %s with %d edits", params.FilePath, editsApplied)
+		description = fmt.Sprintf("Create file %s with %d edits", shown, editsApplied)
 	}
 	p, err := edit.permissions.Request(edit.ctx, permission.CreatePermissionRequest{
 		SessionID:   sessionID,
-		Path:        fsext.PathOrPrefix(params.FilePath, edit.workingDir),
+		Path:        scope,
 		ToolCallID:  call.ID,
 		ToolName:    MultiEditToolName,
 		Action:      "write",
 		Description: description,
 		Params: MultiEditPermissionsParams{
-			FilePath:   params.FilePath,
+			FilePath:   shown,
 			OldContent: "",
 			NewContent: currentContent,
 		},
@@ -272,22 +273,23 @@ func processMultiEditExistingFile(edit editContext, params MultiEditParams, call
 	// Generate diff and check permissions
 	_, additions, removals := diff.GenerateDiff(oldContent, currentContent, strings.TrimPrefix(params.FilePath, edit.workingDir))
 
+	shown, scope := fsext.PermissionScope(params.FilePath, edit.workingDir)
 	editsApplied := len(params.Edits) - len(failedEdits)
 	var description string
 	if len(failedEdits) > 0 {
-		description = fmt.Sprintf("Apply %d of %d edits to file %s (%d failed)", editsApplied, len(params.Edits), params.FilePath, len(failedEdits))
+		description = fmt.Sprintf("Apply %d of %d edits to file %s (%d failed)", editsApplied, len(params.Edits), shown, len(failedEdits))
 	} else {
-		description = fmt.Sprintf("Apply %d edits to file %s", editsApplied, params.FilePath)
+		description = fmt.Sprintf("Apply %d edits to file %s", editsApplied, shown)
 	}
 	p, err := edit.permissions.Request(edit.ctx, permission.CreatePermissionRequest{
 		SessionID:   sessionID,
-		Path:        fsext.PathOrPrefix(params.FilePath, edit.workingDir),
+		Path:        scope,
 		ToolCallID:  call.ID,
 		ToolName:    MultiEditToolName,
 		Action:      "write",
 		Description: description,
 		Params: MultiEditPermissionsParams{
-			FilePath:   params.FilePath,
+			FilePath:   shown,
 			OldContent: oldContent,
 			NewContent: currentContent,
 		},

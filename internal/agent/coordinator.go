@@ -205,6 +205,8 @@ type coordinator struct {
 	allSkills    []*skills.Skill // Pre-filter: all discovered after dedup.
 	activeSkills []*skills.Skill // Post-filter: active skills only.
 	skillTracker *skills.Tracker
+	// skillsRoots are the physical skills roots pinned when the workspace loaded.
+	skillsRoots []string
 
 	// prompts holds each main agent's prompt template, and skillKeys the
 	// skill toggle state its system prompt was last built with, so a
@@ -257,13 +259,7 @@ func NewCoordinator(ctx context.Context, opts CoordinatorOptions) (Coordinator, 
 	// backend.CreateWorkspace) and passed in via the manager. If no
 	// manager was provided (legacy callers), fall back to an in-line
 	// discovery so the coordinator still works.
-	var allSkills, activeSkills []*skills.Skill
-	if opts.Skills != nil {
-		allSkills = opts.Skills.AllSkills()
-		activeSkills = opts.Skills.ActiveSkills()
-	} else {
-		allSkills, activeSkills = discoverSkills(opts.Config)
-	}
+	allSkills, activeSkills, skillsRoots := coordinatorSkills(opts)
 	skillTracker := skills.NewTracker(activeSkills)
 
 	c := &coordinator{
@@ -282,6 +278,7 @@ func NewCoordinator(ctx context.Context, opts CoordinatorOptions) (Coordinator, 
 		allSkills:       allSkills,
 		activeSkills:    activeSkills,
 		skillTracker:    skillTracker,
+		skillsRoots:     skillsRoots,
 		interactive:     opts.Interactive,
 		hookRunner:      opts.HookRunner,
 		shellOwner:      opts.ShellOwner,
@@ -1170,12 +1167,12 @@ func (c *coordinator) buildTools(ctx context.Context, agent config.Agent, isSubA
 		tools.NewEditTool(c.lspManager, c.permissions, c.history, c.filetracker, c.cfg.WorkingDir()),
 		tools.NewMultiEditTool(c.lspManager, c.permissions, c.history, c.filetracker, c.cfg.WorkingDir()),
 		tools.NewFetchTool(c.permissions, c.cfg.WorkingDir(), nil),
-		tools.NewGlobTool(c.cfg.WorkingDir(), c.cfg.Config().Tools.Glob),
-		tools.NewGrepTool(c.cfg.WorkingDir(), c.cfg.Config().Tools.Grep),
+		tools.NewGlobTool(c.permissions, c.cfg.WorkingDir(), c.cfg.Config().Tools.Glob),
+		tools.NewGrepTool(c.permissions, c.cfg.WorkingDir(), c.cfg.Config().Tools.Grep),
 		tools.NewLsTool(c.permissions, c.cfg.WorkingDir(), c.cfg.Config().Tools.Ls),
 		tools.NewSourcegraphTool(nil),
 		tools.NewTodosTool(c.sessions),
-		tools.NewViewTool(c.lspManager, c.permissions, c.filetracker, c.skillTracker, c.cfg.WorkingDir(), c.cfg.Config().Options.SkillsPaths...),
+		tools.NewViewTool(c.lspManager, c.permissions, c.filetracker, c.skillTracker, c.cfg.WorkingDir(), c.skillsRoots...),
 		tools.NewWriteTool(c.lspManager, c.permissions, c.history, c.filetracker, c.cfg.WorkingDir()),
 	)
 
@@ -2108,6 +2105,14 @@ func (c *coordinator) updateParentSessionCost(ctx context.Context, childSessionI
 	return nil
 }
 
+// coordinatorSkills returns the skills and the pinned physical skills roots, from the manager when there is one.
+func coordinatorSkills(opts CoordinatorOptions) (allSkills, activeSkills []*skills.Skill, roots []string) {
+	if opts.Skills != nil {
+		return opts.Skills.AllSkills(), opts.Skills.ActiveSkills(), opts.Skills.ResolvedPaths()
+	}
+	return discoverSkills(opts.Config)
+}
+
 // discoverSkills is a thin fallback wrapper used only when no
 // skills.Manager has been threaded through to the coordinator. All
 // production call sites (backend.CreateWorkspace, setupLocalWorkspace)
@@ -2116,7 +2121,7 @@ func (c *coordinator) updateParentSessionCost(ctx context.Context, childSessionI
 // NOT publish to the package-level broker — there are no subscribers in
 // that case, so doing so would be misleading without delivering the
 // snapshot anywhere useful.
-func discoverSkills(cfg *config.ConfigStore) (allSkills, activeSkills []*skills.Skill) {
+func discoverSkills(cfg *config.ConfigStore) (allSkills, activeSkills []*skills.Skill, roots []string) {
 	opts := cfg.Config().Options
 	var paths, disabled []string
 	if opts != nil {
@@ -2127,13 +2132,15 @@ func discoverSkills(cfg *config.ConfigStore) (allSkills, activeSkills []*skills.
 	if r := cfg.Resolver(); r != nil {
 		resolver = r.ResolveValue
 	}
-	allSkills, activeSkills, states := skills.DiscoverFromConfig(skills.DiscoveryConfig{
+	discoveryCfg := skills.DiscoveryConfig{
 		SkillsPaths:    paths,
 		DisabledSkills: disabled,
 		Resolver:       resolver,
-	})
+	}
+	roots = discoveryCfg.TrustPaths(config.ProjectBoundary(cfg.WorkingDir()))
+	allSkills, activeSkills, states := skills.DiscoverFromConfig(discoveryCfg)
 	logDiscoveryStats(states, paths, allSkills, activeSkills, disabled)
-	return allSkills, activeSkills
+	return allSkills, activeSkills, roots
 }
 
 // logTurnSkillUsage emits a per-turn diagnostic line showing which skills

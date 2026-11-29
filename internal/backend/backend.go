@@ -552,10 +552,12 @@ func (b *Backend) CreateWorkspace(args proto.Workspace) (*Workspace, proto.Works
 	// constructed WITHOUT WithGlobalMirror to prevent last-writer-wins
 	// cross-talk between workspaces.
 	discoveryCfg := skillsDiscoveryConfig(cfg)
+	// Pin the physical skills roots once; the manager hands them to the view tool.
+	roots := discoveryCfg.TrustPaths(config.ProjectBoundary(cfg.WorkingDir()))
 	allSkills, activeSkills, skillStates := skills.DiscoverFromConfig(discoveryCfg)
 	skillsMgr := skills.NewManager(
 		allSkills, activeSkills, skillStates,
-		skills.WithResolvedPaths(discoveryCfg.ResolvePaths()),
+		skills.WithResolvedPaths(roots),
 		skills.WithWorkingDir(discoveryCfg.WorkingDir),
 	)
 

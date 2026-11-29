@@ -6,6 +6,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"github.com/charmbracelet/crush/internal/fsext"
 )
 
 // SourceType describes where a visible skill comes from.
@@ -136,19 +138,7 @@ func isProjectSkillPath(basePath, workingDir string) bool {
 	if workingDir == "" {
 		return false
 	}
-	absBase, err := filepath.Abs(basePath)
-	if err != nil {
-		return false
-	}
-	absWD, err := filepath.Abs(workingDir)
-	if err != nil {
-		return false
-	}
-	cleanBase := filepath.Clean(absBase)
-	cleanWD := filepath.Clean(absWD)
-	rel, err := filepath.Rel(cleanWD, cleanBase)
-	if err != nil {
-		return false
-	}
-	return !escapesParent(rel)
+	// Roots are physical paths, so compare against the physical working directory.
+	_, inside := fsext.ResolveInside(basePath, workingDir)
+	return inside
 }
