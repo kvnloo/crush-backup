@@ -15,25 +15,35 @@ import (
 type commandWrapper struct {
 	// name is the wrapper's command name.
 	name string
-	// valueFlags are flags that consume the following token as their
-	// value, which must be skipped when hunting for the inner command
-	// (`nice -n 10 ls` → the "10" is not the command).
-	valueFlags []string
+	// boolFlags and valueFlags are every flag the wrapper may be given; a
+	// value flag also consumes the next token (`nice -n 10 ls`). Any other
+	// flag, or an abbreviated long one, makes the wrapper opaque.
+	boolFlags, valueFlags []string
 	// skipOperands is how many non-flag operands belong to the wrapper
 	// itself before the inner command begins (`timeout 5 ls` → 1).
 	skipOperands int
+	// assigns marks env: a lone - means -i, and NAME=VALUE operands come
+	// before the command.
+	assigns bool
 }
 
+// commandWrappers lists only flags that leave the command, its PATH lookup
+// and its directory alone, so env -S, -P, -C and -a are opaque.
 var commandWrappers = []commandWrapper{
-	// `env` takes NAME=VALUE assignments before its command, and they are
-	// deliberately not skipped here: an assignment is environment steering
-	// of the same kind as a `FOO=bar cmd` prefix, so it has to fail the
-	// same way. The assignment is left in place as the inner argv's first
-	// token, which matches nothing and so resolves to itself.
-	{name: "env", valueFlags: []string{"-u", "--unset", "-C", "--chdir", "-S", "--split-string"}},
+	{
+		name:       "env",
+		boolFlags:  []string{"-i", "--ignore-environment", "-0", "--null", "-v", "--debug"},
+		valueFlags: []string{"-u", "--unset"},
+		assigns:    true,
+	},
 	{name: "nohup"},
 	{name: "nice", valueFlags: []string{"-n", "--adjustment"}},
-	{name: "timeout", skipOperands: 1, valueFlags: []string{"-s", "--signal", "-k", "--kill-after"}},
+	{
+		name:         "timeout",
+		boolFlags:    []string{"-p", "--preserve-status", "-f", "--foreground", "-v", "--verbose"},
+		valueFlags:   []string{"-s", "--signal", "-k", "--kill-after"},
+		skipOperands: 1,
+	},
 }
 
 // maxWrapperDepth bounds how many nested wrappers are unwrapped, so a
@@ -57,20 +67,78 @@ func ResolveArgv(argv []string) []string {
 	return argv
 }
 
+// commandLayers returns argv and every command it wraps, outermost first:
+// `env X=1 nice curl` yields `env X=1 nice curl`, `nice curl` and `curl`.
+// Unlike [ResolveArgv] it skips env's NAME=VALUE operands, which would
+// otherwise hide the command behind them. opaque reports a wrapper whose
+// inner command can't be read from argv, such as `env -S 'curl x'`.
+// Every peel shortens argv, so the walk ends without a depth limit, and
+// every layer is non-empty.
+func commandLayers(argv []string) (layers [][]string, opaque bool) {
+	for len(argv) > 0 {
+		layers = append(layers, argv)
+		inner, ok, hidden := peel(argv)
+		if hidden {
+			return layers, true
+		}
+		if !ok {
+			break
+		}
+		if wrapperFor(argv[0]).assigns {
+			// GNU env treats any operand holding = as an assignment.
+			for len(inner) > 0 && strings.Contains(inner[0], "=") {
+				inner = inner[1:]
+			}
+		}
+		argv = inner
+	}
+	return layers, false
+}
+
+// blockedName names the command a block refused, innermost match first, so
+// `env X=1 curl` reports curl and `env X=1 ls` with env banned reports env.
+func blockedName(args []string, blockFunc BlockFunc) string {
+	layers, _ := commandLayers(args)
+	for i := len(layers) - 1; i >= 0; i-- {
+		if blockFunc(layers[i]) {
+			return normalizeCommand(layers[i][0])
+		}
+	}
+	if len(args) == 0 {
+		return ""
+	}
+	return normalizeCommand(args[0])
+}
+
 // peelWrapper strips a leading command wrapper and returns the command it
-// would run. The second result is false when argv is not a wrapper, or is a
-// wrapper with no inner command — `env` alone just prints the environment.
+// would run. The second result is false when argv is not a wrapper, is a
+// wrapper with no inner command (`env` alone prints the environment), or
+// hides its inner command behind an opaque flag.
 func peelWrapper(argv []string) ([]string, bool) {
-	if len(argv) == 0 {
-		return nil, false
-	}
-	idx := slices.IndexFunc(commandWrappers, func(w commandWrapper) bool {
-		return w.name == normalizeCommand(argv[0])
-	})
+	inner, ok, _ := peel(argv)
+	return inner, ok
+}
+
+// wrapperFor returns the wrapper named by cmd, or the zero wrapper.
+func wrapperFor(cmd string) commandWrapper {
+	name := normalizeCommand(cmd)
+	idx := slices.IndexFunc(commandWrappers, func(w commandWrapper) bool { return w.name == name })
 	if idx < 0 {
-		return nil, false
+		return commandWrapper{}
 	}
-	w := commandWrappers[idx]
+	return commandWrappers[idx]
+}
+
+// peel is [peelWrapper] that also reports whether a flag hid the inner
+// command.
+func peel(argv []string) (inner []string, ok, opaque bool) {
+	if len(argv) == 0 {
+		return nil, false, false
+	}
+	w := wrapperFor(argv[0])
+	if w.name == "" {
+		return nil, false, false
+	}
 
 	rest := argv[1:]
 	operandsSkipped := 0
@@ -78,21 +146,21 @@ func peelWrapper(argv []string) ([]string, bool) {
 		tok := rest[0]
 		switch {
 		case tok == "--":
-			rest = rest[1:]
 			// Everything after -- is the inner command.
-			if len(rest) == 0 {
-				return nil, false
-			}
-			return rest, true
-		case isFlag(tok):
-			// A flag that takes a separate value consumes the next token
-			// too, unless it was given as --flag=value.
-			consumesValue := slices.Contains(w.valueFlags, flagName(tok)) &&
-				!strings.Contains(tok, "=")
 			rest = rest[1:]
-			if consumesValue {
+			return rest, len(rest) > 0, false
+		case tok == "-" && w.assigns:
+			rest = rest[1:]
+		case isFlag(tok) && operandsSkipped == 0:
+			// getopt stops at the first operand, so `timeout 5 -s` runs -s.
+			takesNext, known := w.scanFlag(tok)
+			if !known {
+				return nil, false, true
+			}
+			rest = rest[1:]
+			if takesNext {
 				if len(rest) == 0 {
-					return nil, false
+					return nil, false, false
 				}
 				rest = rest[1:]
 			}
@@ -102,11 +170,37 @@ func peelWrapper(argv []string) ([]string, bool) {
 		default:
 			// First token that is not part of the wrapper's own
 			// arguments: this is the command being wrapped.
-			return rest, true
+			return rest, true, false
 		}
 	}
 	// Wrapper with no inner command.
-	return nil, false
+	return nil, false, false
+}
+
+// scanFlag reads flag tok the way getopt does. known is false for a flag
+// outside the wrapper's spec; takesNext reports that the next token is the
+// flag's value, as in `-iu FOO` but not `-uFOO` or `--unset=FOO`.
+func (w commandWrapper) scanFlag(tok string) (takesNext, known bool) {
+	if strings.HasPrefix(tok, "--") {
+		name, _, inline := strings.Cut(tok, "=")
+		switch {
+		case slices.Contains(w.valueFlags, name):
+			return !inline, true
+		case slices.Contains(w.boolFlags, name) && !inline:
+			return false, true
+		}
+		return false, false
+	}
+	for i := 1; i < len(tok); i++ {
+		flag := "-" + tok[i:i+1]
+		switch {
+		case slices.Contains(w.valueFlags, flag):
+			return i == len(tok)-1, true
+		case !slices.Contains(w.boolFlags, flag):
+			return false, false
+		}
+	}
+	return false, true
 }
 
 // isFlag reports whether tok is a command-line flag rather than an operand.

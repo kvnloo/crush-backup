@@ -96,6 +96,9 @@ func TestIsSafeReadOnly_Denied(t *testing.T) {
 		input string
 	}{
 		// Bypasses the old string-prefix matcher accepted.
+		{"env -P steers the PATH lookup", "env -P /tmp/evil ls"},
+		{"env -C changes directory", "env -C /tmp/evil git status"},
+		{"nice obsolete numeric flag", "nice -5 ls"},
 		{"newline separated unsafe command", "echo hi\nrm -rf /tmp/pwned"},
 		{"redirect overwrites a file", "echo pwned > ~/.bashrc"},
 		{"append redirect", "echo pwned >> ~/.zshrc"},

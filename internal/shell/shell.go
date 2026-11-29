@@ -202,17 +202,20 @@ func CommandsBlocker(cmds []string) BlockFunc {
 		bannedSet[normalizeCommand(cmd)] = struct{}{}
 	}
 
-	return func(args []string) bool {
-		// Resolve through any wrapper first: `nice curl` is an invocation
-		// of curl, and a rule about curl has to see it as one. The list of
-		// commands allowed to skip a prompt peels the same way, so both
-		// answer "what actually runs here" identically.
-		args = ResolveArgv(args)
-		if len(args) == 0 {
-			return false
-		}
+	// `nice curl` runs curl, so the command behind any wrappers is judged.
+	return innermost(func(args []string) bool {
 		_, ok := bannedSet[normalizeCommand(args[0])]
 		return ok
+	})
+}
+
+// innermost lifts a check on one command into a BlockFunc that judges the
+// command an argv actually runs. A wrapper that hides its inner command,
+// such as `env -S`, is refused, since what it runs can't be checked.
+func innermost(match func(args []string) bool) BlockFunc {
+	return func(args []string) bool {
+		layers, opaque := commandLayers(args)
+		return opaque || len(layers) > 0 && match(layers[len(layers)-1])
 	}
 }
 
@@ -231,11 +234,14 @@ type Rule struct {
 }
 
 // Match reports whether the given expanded argument list is blocked by the
-// rule. The argv is resolved through any command wrapper first, so a rule
-// about `npm install -g` catches `nice npm install -g` too.
+// rule. The command behind any wrappers is judged, so a rule about
+// `npm install -g` catches `nice npm install -g` too.
 func (r Rule) Match(args []string) bool {
-	args = ResolveArgv(args)
-	if len(args) == 0 || normalizeCommand(args[0]) != normalizeCommand(r.Command) {
+	return innermost(r.matchLayer)(args)
+}
+
+func (r Rule) matchLayer(args []string) bool {
+	if normalizeCommand(args[0]) != normalizeCommand(r.Command) {
 		return false
 	}
 
@@ -413,7 +419,7 @@ func CheckCommand(command string, blockFuncs []BlockFunc) CommandCheck {
 					// A named match outranks anything found earlier: it is the
 					// most specific thing that can be said about the command,
 					// and the only finding a user can act on.
-					result = CommandCheck{Matched: true, Reason: normalizeCommand(ResolveArgv(args)[0])}
+					result = CommandCheck{Matched: true, Reason: blockedName(args, blockFunc)}
 					return false
 				}
 			}

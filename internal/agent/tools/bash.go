@@ -114,8 +114,8 @@ var defaultBlockedCommands = []string{
 	"su",
 	"sudo",
 
-	// Indirect execution: these run a command name the static check can't
-	// see, so whatever they wrap would never be flagged on its own.
+	// Indirect execution. eval and xargs run commands the check can't see;
+	// env and nohup are looked through, so these only catch them bare.
 	"env",
 	"eval",
 	"nohup",
@@ -283,19 +283,18 @@ func NewBashTool(permissions permission.Service, workingDir, spillDir string, at
 			// Determine working directory
 			execWorkingDir := cmp.Or(params.WorkingDir, workingDir)
 
-			safeReadOnly := isSafeReadOnly(params.Command, userSafe)
+			// Check whether the command is dangerous so we can surface a
+			// warning in the permission dialog. A safe command the block
+			// list would refuse at runtime must not skip the prompt.
+			check := shell.CheckCommand(params.Command, blockFuncs(blocked))
+			safeReadOnly := !check.Matched && isSafeReadOnly(params.Command, userSafe)
 
 			sessionID := GetSessionFromContext(ctx)
 			if sessionID == "" {
 				return fantasy.ToolResponse{}, fmt.Errorf("session ID is required for executing shell command")
 			}
-			// Check whether the command is dangerous so we can surface a
-			// warning in the permission dialog.
-			var check shell.CommandCheck
 			mode := permissions.PermissionMode()
 			if !safeReadOnly {
-				check = shell.CheckCommand(params.Command, blockFuncs(blocked))
-
 				if check.Matched && mode.RefusesDangerous() {
 					return fantasy.NewTextErrorResponse(yoloBlockedMessage(check.Reason)), nil
 				}

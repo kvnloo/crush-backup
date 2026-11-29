@@ -1,6 +1,7 @@
 package shell
 
 import (
+	"slices"
 	"strings"
 	"testing"
 
@@ -78,6 +79,28 @@ func TestCommandBlocking(t *testing.T) {
 			},
 			command:     "npm install typescript",
 			shouldBlock: false,
+		},
+		{
+			name:        "block touch behind env assignments",
+			blockFuncs:  []BlockFunc{CommandsBlocker([]string{"touch"})},
+			command:     "env X=1 touch canary",
+			shouldBlock: true,
+		},
+		{
+			name:        "block npm global install behind env",
+			blockFuncs:  []BlockFunc{ArgumentsBlocker("npm", []string{"install"}, []string{"-g"})},
+			command:     "env NODE_ENV=x npm install -g typescript",
+			shouldBlock: true,
+		},
+		{
+			// A custom check can refuse env with no command at all; naming
+			// it must not need a command behind the assignments.
+			name: "custom block on bare env with assignments",
+			blockFuncs: []BlockFunc{func(args []string) bool {
+				return len(args) == 2 && args[0] == "env"
+			}},
+			command:     "env X=1",
+			shouldBlock: true,
 		},
 	}
 
@@ -348,6 +371,32 @@ func TestCommandsBlocker(t *testing.T) {
 			input:       []string{"/usr/bin/SUDO", "rm"},
 			shouldBlock: true,
 		},
+		{
+			// The assignments env takes must not hide the command after
+			// them from the list.
+			name:        "block behind env assignments",
+			banned:      []string{"curl"},
+			input:       []string{"env", "X=1", "Y=2", "curl", "x"},
+			shouldBlock: true,
+		},
+		{
+			name:        "block behind env assignments and another wrapper",
+			banned:      []string{"curl"},
+			input:       []string{"env", "X=1", "nice", "env", "Y=2", "curl"},
+			shouldBlock: true,
+		},
+		{
+			name:        "env assignments before a harmless command",
+			banned:      []string{"curl"},
+			input:       []string{"env", "X=1", "ls"},
+			shouldBlock: false,
+		},
+		{
+			name:        "env with only assignments",
+			banned:      []string{"curl"},
+			input:       []string{"env", "X=1"},
+			shouldBlock: false,
+		},
 	}
 
 	for _, tt := range tests {
@@ -580,6 +629,9 @@ func TestBlockedCommandReason(t *testing.T) {
 		{"ls -la", ""},
 		{"curl https://example.com", "curl"},
 		{"/usr/bin/curl https://example.com", "curl"},
+		{"env X=1 curl https://example.com", "curl"},
+		{"env -i X=1 nice curl https://example.com", "curl"},
+		{"env X=1 ls", ""},
 		{"$CMD https://example.com", "expansion in command name"},
 		{"echo $(curl https://example.com)", "substitution in arguments"},
 		// A command the shell cannot parse never runs, so there is
@@ -593,4 +645,63 @@ func TestBlockedCommandReason(t *testing.T) {
 			require.Equal(t, tc.reason, BlockedCommandReason(tc.command, funcs))
 		})
 	}
+}
+
+func TestCommandLayers(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name  string
+		input []string
+		want  [][]string
+	}{
+		{"plain", []string{"ls"}, [][]string{{"ls"}}},
+		{"env assignments are skipped", []string{"env", "X=1", "Y=2", "curl", "x"}, [][]string{
+			{"env", "X=1", "Y=2", "curl", "x"}, {"curl", "x"},
+		}},
+		{"env flags and double dash", []string{"env", "-i", "--", "X=1", "curl"}, [][]string{
+			{"env", "-i", "--", "X=1", "curl"}, {"curl"},
+		}},
+		{"nested", []string{"env", "X=1", "nice", "env", "Y=2", "curl"}, [][]string{
+			{"env", "X=1", "nice", "env", "Y=2", "curl"}, {"nice", "env", "Y=2", "curl"}, {"env", "Y=2", "curl"}, {"curl"},
+		}},
+		{"env with only assignments", []string{"env", "X=1"}, [][]string{{"env", "X=1"}}},
+		{"empty", nil, nil},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			got, opaque := commandLayers(tt.input)
+			require.False(t, opaque)
+			require.Equal(t, tt.want, got)
+		})
+	}
+
+	// The block list judges what runs; an env that hides it is refused.
+	curl := CommandsBlocker([]string{"curl"})
+	for _, argv := range [][]string{
+		{"env", "-", "curl", "x"},
+		{"env", "-P", "/usr/bin", "curl", "x"},
+		{"env", "-iu", "FOO", "curl", "x"},
+		{"env", "-uFOO", "curl", "x"},
+		{"env", "-S", "curl x"},
+		{"env", "--split-string=curl x"},
+		{"env", "-iS", "curl x"},
+		{"env", "--split", "curl x"},
+		{"env", "-a", "x", "curl", "y"},
+		{"env", "--argv0", "x", "curl", "y"},
+		{"env", "--uns", "FOO", "curl", "x"},
+		{"env", "--ch", "/tmp", "curl", "x"},
+		{"nice", "--adj", "5", "curl", "x"},
+		{"timeout", "--sig", "KILL", "5", "curl", "x"},
+	} {
+		require.True(t, curl(argv), "%v", argv)
+	}
+	require.False(t, curl([]string{"nohup", "ls"}))
+	require.Equal(t, []string{"-s", "KILL", "ls"}, ResolveArgv([]string{"timeout", "5", "-s", "KILL", "ls"}))
+	require.False(t, curl([]string{"env", "X=1", "ls"}))
+
+	// ResolveArgv stops at maxWrapperDepth; the block list must not.
+	deep := append(slices.Repeat([]string{"nice"}, 2*maxWrapperDepth), "curl")
+	require.True(t, CommandsBlocker([]string{"curl"})(deep))
 }

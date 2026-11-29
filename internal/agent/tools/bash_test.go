@@ -679,3 +679,31 @@ func TestBlockedCommandErrorNamesTheCommand(t *testing.T) {
 	require.Contains(t, resp.Content, "Error: blocked:", "the reason must reach the model")
 	require.NotContains(t, resp.Content, "Exit code 1", "a blocked command has no exit code")
 }
+
+// Wrapped safe commands must run, not skip the prompt and then hit the block list.
+func TestBashTool_WrappedSafeCommandsRun(t *testing.T) {
+	for _, command := range []string{"nohup ls", "env ls", "nohup nice ls"} {
+		t.Run(command, func(t *testing.T) {
+			tool, _, ctx, _ := newModeBashTool(t, permission.PermissionModeYolo)
+			resp := runBashTool(t, tool, ctx, BashParams{Description: "wrapped", Command: command})
+			require.False(t, resp.IsError, resp.Content)
+			require.NotContains(t, resp.Content, "dangerous command")
+		})
+	}
+}
+
+// An env that hides its command is refused in yolo mode even when env itself is allowed.
+func TestBashTool_YoloRefusesEnvSplitString(t *testing.T) {
+	workingDir := t.TempDir()
+	perms := permission.NewPermissionService(workingDir, nil, nil)
+	perms.SetPermissionMode(permission.PermissionModeYolo)
+	attribution := &config.Attribution{TrailerStyle: config.TrailerStyleNone}
+	cfgPerms := &config.Permissions{AllowedCommands: []string{"env"}}
+	tool := NewBashTool(perms, workingDir, workingDir, attribution, "test-model", config.DefaultMaxBackgroundJobs, shell.CoreutilsTurtle, cfgPerms, BackgroundJobs{}, nil)
+	ctx := context.WithValue(t.Context(), SessionIDContextKey, "test-session")
+
+	resp := runBashTool(t, tool, ctx, BashParams{Description: "split", Command: "env -S 'touch ran'"})
+	require.True(t, resp.IsError)
+	require.Contains(t, resp.Content, "env is a dangerous command")
+	require.NoFileExists(t, filepath.Join(workingDir, "ran"))
+}
