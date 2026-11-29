@@ -96,7 +96,7 @@ func Run(ctx context.Context, opts RunOptions) (err error) {
 		return fmt.Errorf("could not parse command: %w", err)
 	}
 
-	runner, err := newRunner(opts.Cwd, opts.Env, opts.Stdin, stdout, stderr, opts.BlockFuncs, opts.Coreutils)
+	runner, err := newRunner(opts.Cwd, opts.Env, opts.Stdin, stdout, stderr, opts.BlockFuncs, opts.Coreutils, false)
 	if err != nil {
 		return fmt.Errorf("could not run command: %w", err)
 	}
@@ -224,9 +224,13 @@ func RunAndCapturePTY(ctx context.Context, opts RunOptions) (CaptureResult, erro
 
 // newRunner constructs an [interp.Runner] configured with the standard
 // Crush handler stack. Shared by the stateless [Run] entrypoint and the
-// stateful [Shell] so the two surfaces cannot drift.
-func newRunner(cwd string, env []string, stdin io.Reader, stdout, stderr io.Writer, blockFuncs []BlockFunc, coreutils CoreutilsMode) (*interp.Runner, error) {
+// stateful [Shell] so the two surfaces cannot drift. hardenGit adds the git
+// config overrides described at [gitHardeningConfig].
+func newRunner(cwd string, env []string, stdin io.Reader, stdout, stderr io.Writer, blockFuncs []BlockFunc, coreutils CoreutilsMode, hardenGit bool) (*interp.Runner, error) {
 	env = withNonInteractiveEnv(env)
+	if hardenGit {
+		env = withGitHardening(env)
+	}
 	return interp.New(
 		interp.StdIO(stdin, stdout, stderr),
 		interp.Interactive(false),

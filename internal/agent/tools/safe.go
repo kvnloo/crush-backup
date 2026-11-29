@@ -246,14 +246,22 @@ func init() {
 // not match a [safeCommand] entry all result in false — which costs the
 // user a permission prompt and nothing more.
 func isSafeReadOnly(command string, extra []safeCommand) bool {
+	_, ok := safeCommandsIn(command, extra)
+	return ok
+}
+
+// safeCommandsIn is [isSafeReadOnly], also returning the resolved program
+// name of every command it matched, so callers can tell which programs an
+// approved command runs without parsing it again.
+func safeCommandsIn(command string, extra []safeCommand) (programs []string, ok bool) {
 	file, err := syntax.NewParser().Parse(strings.NewReader(command), "")
-	if err != nil {
-		return false
+	if err != nil || len(file.Stmts) == 0 {
+		return nil, false
 	}
-	if len(file.Stmts) == 0 {
-		return false
+	if !safeStmts(file.Stmts, extra, &programs) {
+		return nil, false
 	}
-	return safeStmts(file.Stmts, extra)
+	return programs, true
 }
 
 // bashGrantKey returns what "allow for session" covers for a command. A
@@ -416,26 +424,27 @@ func runsArbitraryCode(name string) bool {
 // safeStmts reports whether every statement in a list is safe. An empty list
 // is not: a command that resolves to nothing is not something to wave
 // through, and it is the shape a parse surprise tends to take.
-func safeStmts(stmts []*syntax.Stmt, extra []safeCommand) bool {
+func safeStmts(stmts []*syntax.Stmt, extra []safeCommand, programs *[]string) bool {
 	if len(stmts) == 0 {
 		return false
 	}
 	for _, stmt := range stmts {
-		if !safeStmt(stmt, extra) {
+		if !safeStmt(stmt, extra, programs) {
 			return false
 		}
 	}
 	return true
 }
 
-// safeStmt reports whether a single statement is read-only.
+// safeStmt reports whether a single statement is read-only, appending the
+// program of each command it matches to programs.
 //
 // Only a bare call expression qualifies. Pipelines, lists, subshells,
 // conditionals, loops and function definitions are all rejected: each
 // either composes commands in ways this analysis does not model, or (in
 // the case of a pipeline into a non-listed command) has no benefit worth
 // the added surface.
-func safeStmt(stmt *syntax.Stmt, extra []safeCommand) bool {
+func safeStmt(stmt *syntax.Stmt, extra []safeCommand, programs *[]string) bool {
 	if stmt == nil || stmt.Cmd == nil {
 		return false
 	}
@@ -447,7 +456,7 @@ func safeStmt(stmt *syntax.Stmt, extra []safeCommand) bool {
 	// `time` is a shell keyword rather than a command, so it arrives as
 	// its own node. It only measures what it wraps, so defer to that.
 	if clause, ok := stmt.Cmd.(*syntax.TimeClause); ok {
-		return clause.Stmt != nil && safeStmt(clause.Stmt, extra)
+		return clause.Stmt != nil && safeStmt(clause.Stmt, extra, programs)
 	}
 	// Composing read-only commands leaves them read-only, so a chain is
 	// judged by its parts: `&&`, `||`, and `|` are safe exactly when both
@@ -459,14 +468,14 @@ func safeStmt(stmt *syntax.Stmt, extra []safeCommand) bool {
 	if bin, ok := stmt.Cmd.(*syntax.BinaryCmd); ok {
 		switch bin.Op {
 		case syntax.AndStmt, syntax.OrStmt, syntax.Pipe, syntax.PipeAll:
-			return safeStmt(bin.X, extra) && safeStmt(bin.Y, extra)
+			return safeStmt(bin.X, extra, programs) && safeStmt(bin.Y, extra, programs)
 		default:
 			return false
 		}
 	}
 	// A subshell changes where the commands run, not what they may do.
 	if sub, ok := stmt.Cmd.(*syntax.Subshell); ok {
-		return safeStmts(sub.Stmts, extra)
+		return safeStmts(sub.Stmts, extra, programs)
 	}
 	call, ok := stmt.Cmd.(*syntax.CallExpr)
 	if !ok {
@@ -481,20 +490,24 @@ func safeStmt(stmt *syntax.Stmt, extra []safeCommand) bool {
 	if !ok {
 		return false
 	}
-	return safeArgv(argv, extra)
+	return safeArgv(argv, extra, programs)
 }
 
 // safeArgv reports whether a fully-literal argv is a safe command. The argv
 // is first resolved through any command wrapper, with the same peeling the
 // deny list applies, so the two lists cannot disagree about which command is
 // being run.
-func safeArgv(argv []string, extra []safeCommand) bool {
+func safeArgv(argv []string, extra []safeCommand, programs *[]string) bool {
 	argv = shell.ResolveArgv(argv)
 	if len(argv) == 0 {
 		return false
 	}
 	match := func(sc safeCommand) bool { return sc.matches(argv) }
-	return slices.ContainsFunc(safeCommands, match) || slices.ContainsFunc(extra, match)
+	if !slices.ContainsFunc(safeCommands, match) && !slices.ContainsFunc(extra, match) {
+		return false
+	}
+	*programs = append(*programs, shell.NormalizeCommandName(argv[0]))
+	return true
 }
 
 // userSafeCommands turns configured safe command lines into entries.

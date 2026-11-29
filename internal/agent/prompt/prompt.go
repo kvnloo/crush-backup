@@ -327,11 +327,21 @@ func isGitRepo(dir string) bool {
 	return err == nil
 }
 
+// gitConfigCache holds the repository config verdicts for [getGitStatus].
+var gitConfigCache shell.GitConfigCache
+
 func getGitStatus(ctx context.Context, dir string) (string, error) {
+	branch := getGitBranch(dir)
+	// Nobody approved these commands, so git runs hardened, and not at all
+	// unless the repository's config is known to be inert. The verdict is
+	// cached so a prompt build spawns no extra git while nothing changed.
+	if _, untrusted := gitConfigCache.Check(ctx, dir); untrusted {
+		return branch, nil
+	}
 	sh := shell.NewShell(&shell.Options{
 		WorkingDir: dir,
+		HardenGit:  true,
 	})
-	branch := getGitBranch(dir)
 	status, err := getGitStatusSummary(ctx, sh)
 	if err != nil {
 		return "", err
