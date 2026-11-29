@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"os"
+	"slices"
 	"time"
 
 	"charm.land/fantasy"
@@ -153,14 +154,14 @@ func (c *coordinator) agenticFetchTool(_ context.Context, client *http.Client) (
 
 			webFetchTool := tools.NewWebFetchTool(tmpDir, client)
 			webSearchTool := tools.NewWebSearchTool(client)
-			fetchTools := []fantasy.AgentTool{
+			fetchTools := withoutDisabledTools([]fantasy.AgentTool{
 				webFetchTool,
 				webSearchTool,
 				tools.NewGlobTool(tmpDir, c.cfg.Config().Tools.Glob),
 				tools.NewGrepTool(tmpDir, c.cfg.Config().Tools.Grep),
 				tools.NewSourcegraphTool(client),
 				tools.NewViewTool(c.lspManager, c.permissions, c.filetracker, nil, tmpDir),
-			}
+			}, c.cfg.Config().Options.DisabledTools)
 
 			// Subagent tools run without hook interception. The top-level
 			// `agentic_fetch` call itself is already wrapped from the coder's
@@ -187,10 +188,15 @@ func (c *coordinator) agenticFetchTool(_ context.Context, client *http.Client) (
 				ToolCallID:     call.ID,
 				Prompt:         fullPrompt,
 				SessionTitle:   "Fetch Analysis",
-				SessionSetup: func(sessionID string) {
-					c.permissions.AutoApproveSession(sessionID)
-				},
 			})
 		},
 	), nil
+}
+
+// withoutDisabledTools drops the tools named in disabled, so delegating to
+// the fetch subagent cannot reach a tool the user turned off.
+func withoutDisabledTools(all []fantasy.AgentTool, disabled []string) []fantasy.AgentTool {
+	return slices.DeleteFunc(all, func(t fantasy.AgentTool) bool {
+		return slices.Contains(disabled, t.Info().Name)
+	})
 }
