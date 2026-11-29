@@ -13,6 +13,7 @@ import (
 	"github.com/charmbracelet/crush/internal/config"
 	"github.com/charmbracelet/crush/internal/csync"
 	"github.com/charmbracelet/crush/internal/env"
+	"github.com/charmbracelet/crush/internal/lsp/lsptest"
 	"github.com/charmbracelet/x/powernap/pkg/lsp/protocol"
 	"github.com/stretchr/testify/require"
 )
@@ -286,13 +287,7 @@ func TestEnsureFileOpenReportsAlreadyOpenFiles(t *testing.T) {
 func newFakeServerClient(t *testing.T, dir string) *Client {
 	t.Helper()
 
-	exe, err := os.Executable()
-	require.NoError(t, err)
-	cfg := config.LSPConfig{
-		Command:   exe,
-		FileTypes: []string{"go"},
-		Env:       map[string]string{fakeServerEnv: "1"},
-	}
+	cfg := lsptest.Config(t, "go")
 	resolver := config.NewShellVariableResolver(env.NewFromMap(map[string]string{}))
 	c, err := New("fake", cfg, resolver, dir, false)
 	require.NoError(t, err)
@@ -347,4 +342,30 @@ func TestRestartReopensFiles(t *testing.T) {
 		return len(c.GetFileDiagnostics(uri)) == 1
 	}, 5*time.Second, 10*time.Millisecond)
 	require.Equal(t, DiagnosticCounts{Error: 1}, c.GetDiagnosticCounts())
+}
+
+func TestServerApplyEditIsDeclined(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	canary := filepath.Join(dir, "canary.txt")
+	require.NoError(t, os.WriteFile(canary, []byte("keep me"), 0o644))
+	trigger := filepath.Join(dir, lsptest.ApplyEditTrigger)
+	require.NoError(t, os.WriteFile(trigger, []byte(canary), 0o644))
+	uri := protocol.URIFromPath(trigger)
+	c := newFakeServerClient(t, dir)
+
+	require.NoError(t, c.OpenFile(t.Context(), trigger))
+	require.Eventually(t, func() bool {
+		return len(c.GetFileDiagnostics(uri)) == 1
+	}, 5*time.Second, 10*time.Millisecond)
+
+	var result protocol.ApplyWorkspaceEditResult
+	require.NoError(t, json.Unmarshal([]byte(c.GetFileDiagnostics(uri)[0].Message), &result))
+	require.False(t, result.Applied)
+	require.Equal(t, applyEditDeclinedReason, result.FailureReason)
+
+	content, err := os.ReadFile(canary)
+	require.NoError(t, err)
+	require.Equal(t, "keep me", string(content))
 }

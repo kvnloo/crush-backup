@@ -154,6 +154,11 @@ func (c *Client) Shutdown() {
 	c.client.Kill()
 }
 
+// WorkDir returns the working directory the client edits are confined to.
+func (c *Client) WorkDir() string {
+	return c.cwd
+}
+
 // GetOffsetEncoding returns the negotiated offset encoding for this client.
 func (c *Client) GetOffsetEncoding() powernap.OffsetEncoding {
 	return c.client.GetOffsetEncoding()
@@ -232,7 +237,7 @@ func (c *Client) createPowernapClient() error {
 
 // registerHandlers registers the standard LSP notification and request handlers.
 func (c *Client) registerHandlers() {
-	c.RegisterServerRequestHandler("workspace/applyEdit", HandleApplyEdit(c.client.GetOffsetEncoding()))
+	c.RegisterServerRequestHandler("workspace/applyEdit", HandleApplyEdit)
 	c.RegisterServerRequestHandler("workspace/configuration", HandleWorkspaceConfiguration)
 	c.RegisterServerRequestHandler("client/registerCapability", HandleRegisterCapability)
 	c.RegisterServerRequestHandler("window/workDoneProgress/create", HandleWorkDoneProgressCreate)
