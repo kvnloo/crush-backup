@@ -176,7 +176,9 @@ event name is a config error.
 | `PreToolUse`         | Before a tool runs                             | allow/deny, halt, rewrite input, context | tool name | same                        |
 | `PostToolUse`        | After a tool succeeds                          | halt, replace output, context, feedback  | tool name | same                        |
 | `PostToolUseFailure` | After a tool fails                             | halt, context                            | tool name | same                        |
+| `PrePermission`      | About to show a permission prompt              | allow/deny, halt                         | tool name | none                        |
 | `PermissionRequest`  | Permission prompt shown                        | observe                                  | tool name | same (observe only here)    |
+| `PermissionDenied`   | A permission request was denied                 | observe                                  | tool name | none                        |
 | `PermissionResult`   | Prompt granted, denied, or cancelled           | observe                                  | tool name | none                        |
 | `SessionStart`       | Session created, or resumed with `--continue`  | observe                                  | —         | same                        |
 | `SessionEnd`         | App exits (2s budget)                          | observe                                  | —         | same                        |
@@ -209,6 +211,29 @@ per delegated turn. The outer subagent tool call itself _is_ hooked.
 mode never prompt and so fire neither. `PermissionResult` always follows its
 `PermissionRequest`, even when the turn is cancelled while the prompt is open;
 its `decision` field says which way it went.
+
+**`PrePermission` decides instead of you.** It fires at the moment a prompt
+would appear, after the allow-list, `PreToolUse` approvals and any
+already-granted session permission have been used, so it never runs twice for
+the same call. Returning `decision: "allow"` grants the call and no prompt is
+shown; `decision: "block"` denies it, and the `reason` is handed to the model as
+the tool's error so it stops retrying the same call in a new shape. Silence
+falls through to the prompt. Several hooks may be configured; the first one
+that returns a decision wins. This is the same seam the built-in `auto`
+permission mode uses, so a hook here is an override rather than a replacement:
+it runs after the classifier had its say.
+
+**`PermissionDenied` reports a refusal.** It fires after a request was denied,
+by you or by policy, and cannot change the outcome. Use it to notify, log, or
+count. It is fire-and-forget: the denial never waits for the hook.
+
+**Transcript context.** A hook that needs to know what the conversation has
+been about can set `"include_transcript": true`. The payload then carries a
+`transcript` field and `CRUSH_TRANSCRIPT` is exported, holding a reasoning-blind
+excerpt of the session: user messages and tool calls only, so assistant prose,
+tool output and model reasoning stay out. The excerpt is capped at the most
+recent 60 entries, with long entries middle-truncated. It is opt-in per hook,
+and hooks that do not ask for it never pay for it.
 
 **SessionEnd** fires once, for the session you were last working in, after the
 running turn has been cancelled (so you will see `Interrupt` first). It has a
@@ -367,6 +392,7 @@ The available environment variables are:
 | `CRUSH_SESSION_ID`           | Current session ID.                            |
 | `CRUSH_CWD`                  | Working directory.                             |
 | `CRUSH_PROJECT_DIR`          | Project root directory.                        |
+| `CRUSH_TRANSCRIPT`           | For hooks with `include_transcript`: the reasoning-blind conversation excerpt. |
 | `CLAUDE_PROJECT_DIR`         | Same as `CRUSH_PROJECT_DIR`, for scripts written for Claude Code. |
 | `CRUSH_TOOL_INPUT_COMMAND`   | For `bash` calls: the shell command being run. |
 | `CRUSH_TOOL_INPUT_FILE_PATH` | For file tools: the target file path.          |
