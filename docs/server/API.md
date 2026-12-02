@@ -193,7 +193,7 @@ returns. A `session` event, for example, carries the same object as
 | `run_complete`                 | The agent finished a turn. See [Sending a prompt](#sending-a-prompt).          |
 | `agent_event`                  | Notices from the agent, like errors, finished turns, and login requests.       |
 | `permission_request`           | A tool call needs permission. See [Permissions](#permissions).                 |
-| `permission_notification`      | A permission request was granted, denied, or cancelled.                        |
+| `permission_notification`      | A permission request was granted, denied, or cancelled. `classifying` brackets the auto-mode classifier instead: `true` while it decides, `false` when it stops, with no change to the request itself. |
 | `permission_mode_changed`      | Someone switched the workspace's permission mode.                              |
 | `question_batch_request`       | The agent has questions for the user. See [Questions](#questions).             |
 | `question_batch_notification`  | A batch of questions was answered or cancelled.                                |
