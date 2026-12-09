@@ -322,6 +322,7 @@ func NewCoordinator(ctx context.Context, opts CoordinatorOptions) (Coordinator, 
 			workingDir: c.cfg.WorkingDir(),
 			notify:     c.notify,
 			downstream: c.runComplete,
+			enabled:    func() bool { return c.cfg.Config().Options.GetSavePlans() },
 		}
 	}
 
