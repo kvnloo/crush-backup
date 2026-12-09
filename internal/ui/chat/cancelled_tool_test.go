@@ -34,6 +34,27 @@ func TestCancelledTurnRendersToolErrorAsCancelled(t *testing.T) {
 	}
 }
 
+// A repaired session has no live cancellation flag, but its interrupted
+// result still is not a tool failure.
+func TestInterruptedToolWithoutCancellationMarkerRendersAsWarning(t *testing.T) {
+	t.Parallel()
+
+	content := "tool call was interrupted and did not produce a result, you may retry this call if the result is still needed"
+	result := message.ToolResult{Content: content, IsError: true}
+	out := renderCancelledBash(t, result, false)
+	require.Contains(t, out, "WARN")
+	require.NotContains(t, out, "ERROR")
+	require.Contains(t, out, "Tool call interrupted.")
+	require.NotContains(t, out, content)
+
+	sty := styles.CharmtonePantera()
+	collapsed := ansi.Strip(toolErrorContent(&sty, &result, 120))
+	require.Contains(t, collapsed, "WARN")
+	require.NotContains(t, collapsed, "ERROR")
+	require.Contains(t, collapsed, "Tool call interrupted.")
+	require.NotContains(t, collapsed, content)
+}
+
 // A tool that finished before the turn was cancelled keeps its output.
 func TestCancelledTurnKeepsSuccessfulToolOutput(t *testing.T) {
 	t.Parallel()

@@ -825,14 +825,34 @@ func toolTimerSuffix(sty *styles.Styles) string {
 	return " " + lipgloss.NewStyle().Foreground(sty.WorkingTimerColor).Render(elapsed)
 }
 
+const interruptedToolResultPrefix = "tool call was interrupted and did not produce a result"
+
+func isInterruptedToolResult(content string) bool {
+	return strings.HasPrefix(content, interruptedToolResultPrefix)
+}
+
+// isToolWarning reports user-initiated endings that are not tool failures.
+func isToolWarning(content string) bool {
+	return strings.Contains(content, "User denied permission") ||
+		strings.Contains(content, "User cancelled") ||
+		isInterruptedToolResult(content)
+}
+
+// toolErrorText keeps model-facing retry details out of the transcript.
+func toolErrorText(content string) string {
+	if isInterruptedToolResult(content) {
+		return "Tool call interrupted."
+	}
+	return content
+}
+
 // toolErrorContent formats an error message with an ERROR or WARN tag.
 func toolErrorContent(sty *styles.Styles, result *message.ToolResult, width int) string {
 	if result == nil {
 		return ""
 	}
-	errContent := strings.ReplaceAll(result.Content, "\n", " ")
-	if strings.Contains(errContent, "User denied permission") ||
-		strings.Contains(errContent, "User cancelled") {
+	errContent := strings.ReplaceAll(toolErrorText(result.Content), "\n", " ")
+	if isToolWarning(result.Content) {
 		deniedTag := sty.Tool.WarnTag.Render("WARN")
 		deniedTagWidth := lipgloss.Width(deniedTag)
 		errContent = ansi.Truncate(errContent, width-deniedTagWidth-3, "…")
@@ -852,14 +872,13 @@ func toolErrorBlock(sty *styles.Styles, result *message.ToolResult, width int, e
 		return ""
 	}
 	tag, msgStyle := sty.Tool.ErrorTag.Render("ERROR"), sty.Tool.ErrorMessage
-	if strings.Contains(result.Content, "User denied permission") ||
-		strings.Contains(result.Content, "User cancelled") {
+	if isToolWarning(result.Content) {
 		tag, msgStyle = sty.Tool.WarnTag.Render("WARN"), sty.Tool.WarnMessage
 	}
 	indent := lipgloss.Width(tag) + 1
 	textWidth := max(1, width-indent-2)
 	var lines []string
-	for _, para := range strings.Split(strings.TrimSpace(result.Content), "\n") {
+	for _, para := range strings.Split(strings.TrimSpace(toolErrorText(result.Content)), "\n") {
 		// Paths break at their slashes rather than mid-name, so a long
 		// path does not leave the word before it alone on a line.
 		lines = append(lines, strings.Split(ansi.Wrap(strings.TrimRight(para, " \t"), textWidth, "/"), "\n")...)
