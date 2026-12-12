@@ -158,7 +158,7 @@ interactions:
     proto: HTTP/1.1
     proto_major: 1
     proto_minor: 1
-    content_length: 37379
+    content_length: 37439
     host: ""
     body: "{\"max_tokens\":10000,\"messages\":[{\"content\":\"You are Crush, a powerful
       AI Assistant that runs in the CLI.\\n\\n\\u003ccritical_rules\\u003e\\nThese
@@ -544,8 +544,9 @@ interactions:
       text to replace\",\"type\":\"string\"},\"replace_all\":{\"description\":\"Replace
       all occurrences of old_string (default false)\",\"type\":\"boolean\"}},\"required\":[\"file_path\",\"old_string\",\"new_string\"],\"type\":\"object\"},\"strict\":false},\"type\":\"function\"},{\"function\":{\"description\":\"Apply
       multiple find-and-replace edits to a single file in one operation; edits run
-      sequentially. Prefer over edit for multiple changes to the same file. Same exact-match
-      rules as edit apply.\",\"name\":\"multiedit\",\"parameters\":{\"properties\":{\"edits\":{\"description\":\"Array
+      sequentially and are all-or-nothing: if any edit fails, none are written. Prefer
+      over edit for multiple changes to the same file. Same exact-match rules as edit
+      apply.\",\"name\":\"multiedit\",\"parameters\":{\"properties\":{\"edits\":{\"description\":\"Array
       of edit operations to perform sequentially on the file\",\"items\":{\"properties\":{\"new_string\":{\"description\":\"The
       text to replace it with\",\"type\":\"string\"},\"old_string\":{\"description\":\"The
       text to replace\",\"type\":\"string\"},\"replace_all\":{\"description\":\"Replace
@@ -654,7 +655,7 @@ interactions:
     proto: HTTP/1.1
     proto_major: 1
     proto_minor: 1
-    content_length: 37809
+    content_length: 37869
     host: ""
     body: "{\"max_tokens\":10000,\"messages\":[{\"content\":\"You are Crush, a powerful
       AI Assistant that runs in the CLI.\\n\\n\\u003ccritical_rules\\u003e\\nThese
@@ -1044,8 +1045,9 @@ interactions:
       text to replace\",\"type\":\"string\"},\"replace_all\":{\"description\":\"Replace
       all occurrences of old_string (default false)\",\"type\":\"boolean\"}},\"required\":[\"file_path\",\"old_string\",\"new_string\"],\"type\":\"object\"},\"strict\":false},\"type\":\"function\"},{\"function\":{\"description\":\"Apply
       multiple find-and-replace edits to a single file in one operation; edits run
-      sequentially. Prefer over edit for multiple changes to the same file. Same exact-match
-      rules as edit apply.\",\"name\":\"multiedit\",\"parameters\":{\"properties\":{\"edits\":{\"description\":\"Array
+      sequentially and are all-or-nothing: if any edit fails, none are written. Prefer
+      over edit for multiple changes to the same file. Same exact-match rules as edit
+      apply.\",\"name\":\"multiedit\",\"parameters\":{\"properties\":{\"edits\":{\"description\":\"Array
       of edit operations to perform sequentially on the file\",\"items\":{\"properties\":{\"new_string\":{\"description\":\"The
       text to replace it with\",\"type\":\"string\"},\"old_string\":{\"description\":\"The
       text to replace\",\"type\":\"string\"},\"replace_all\":{\"description\":\"Replace
@@ -1152,7 +1154,7 @@ interactions:
     proto: HTTP/1.1
     proto_major: 1
     proto_minor: 1
-    content_length: 38335
+    content_length: 38395
     host: ""
     body: "{\"max_tokens\":10000,\"messages\":[{\"content\":\"You are Crush, a powerful
       AI Assistant that runs in the CLI.\\n\\n\\u003ccritical_rules\\u003e\\nThese
@@ -1546,8 +1548,9 @@ interactions:
       text to replace\",\"type\":\"string\"},\"replace_all\":{\"description\":\"Replace
       all occurrences of old_string (default false)\",\"type\":\"boolean\"}},\"required\":[\"file_path\",\"old_string\",\"new_string\"],\"type\":\"object\"},\"strict\":false},\"type\":\"function\"},{\"function\":{\"description\":\"Apply
       multiple find-and-replace edits to a single file in one operation; edits run
-      sequentially. Prefer over edit for multiple changes to the same file. Same exact-match
-      rules as edit apply.\",\"name\":\"multiedit\",\"parameters\":{\"properties\":{\"edits\":{\"description\":\"Array
+      sequentially and are all-or-nothing: if any edit fails, none are written. Prefer
+      over edit for multiple changes to the same file. Same exact-match rules as edit
+      apply.\",\"name\":\"multiedit\",\"parameters\":{\"properties\":{\"edits\":{\"description\":\"Array
       of edit operations to perform sequentially on the file\",\"items\":{\"properties\":{\"new_string\":{\"description\":\"The
       text to replace it with\",\"type\":\"string\"},\"old_string\":{\"description\":\"The
       text to replace\",\"type\":\"string\"},\"replace_all\":{\"description\":\"Replace
@@ -1696,7 +1699,7 @@ interactions:
     proto: HTTP/1.1
     proto_major: 1
     proto_minor: 1
-    content_length: 39030
+    content_length: 39090
     host: ""
     body: "{\"max_tokens\":10000,\"messages\":[{\"content\":\"You are Crush, a powerful
       AI Assistant that runs in the CLI.\\n\\n\\u003ccritical_rules\\u003e\\nThese
@@ -2096,8 +2099,9 @@ interactions:
       text to replace\",\"type\":\"string\"},\"replace_all\":{\"description\":\"Replace
       all occurrences of old_string (default false)\",\"type\":\"boolean\"}},\"required\":[\"file_path\",\"old_string\",\"new_string\"],\"type\":\"object\"},\"strict\":false},\"type\":\"function\"},{\"function\":{\"description\":\"Apply
       multiple find-and-replace edits to a single file in one operation; edits run
-      sequentially. Prefer over edit for multiple changes to the same file. Same exact-match
-      rules as edit apply.\",\"name\":\"multiedit\",\"parameters\":{\"properties\":{\"edits\":{\"description\":\"Array
+      sequentially and are all-or-nothing: if any edit fails, none are written. Prefer
+      over edit for multiple changes to the same file. Same exact-match rules as edit
+      apply.\",\"name\":\"multiedit\",\"parameters\":{\"properties\":{\"edits\":{\"description\":\"Array
       of edit operations to perform sequentially on the file\",\"items\":{\"properties\":{\"new_string\":{\"description\":\"The
       text to replace it with\",\"type\":\"string\"},\"old_string\":{\"description\":\"The
       text to replace\",\"type\":\"string\"},\"replace_all\":{\"description\":\"Replace
@@ -2212,7 +2216,7 @@ interactions:
     proto: HTTP/1.1
     proto_major: 1
     proto_minor: 1
-    content_length: 39558
+    content_length: 39618
     host: ""
     body: "{\"max_tokens\":10000,\"messages\":[{\"content\":\"You are Crush, a powerful
       AI Assistant that runs in the CLI.\\n\\n\\u003ccritical_rules\\u003e\\nThese
@@ -2616,8 +2620,9 @@ interactions:
       text to replace\",\"type\":\"string\"},\"replace_all\":{\"description\":\"Replace
       all occurrences of old_string (default false)\",\"type\":\"boolean\"}},\"required\":[\"file_path\",\"old_string\",\"new_string\"],\"type\":\"object\"},\"strict\":false},\"type\":\"function\"},{\"function\":{\"description\":\"Apply
       multiple find-and-replace edits to a single file in one operation; edits run
-      sequentially. Prefer over edit for multiple changes to the same file. Same exact-match
-      rules as edit apply.\",\"name\":\"multiedit\",\"parameters\":{\"properties\":{\"edits\":{\"description\":\"Array
+      sequentially and are all-or-nothing: if any edit fails, none are written. Prefer
+      over edit for multiple changes to the same file. Same exact-match rules as edit
+      apply.\",\"name\":\"multiedit\",\"parameters\":{\"properties\":{\"edits\":{\"description\":\"Array
       of edit operations to perform sequentially on the file\",\"items\":{\"properties\":{\"new_string\":{\"description\":\"The
       text to replace it with\",\"type\":\"string\"},\"old_string\":{\"description\":\"The
       text to replace\",\"type\":\"string\"},\"replace_all\":{\"description\":\"Replace
