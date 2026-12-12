@@ -76,8 +76,8 @@ type Request struct {
 	ConfirmDescription string     `json:"confirm_description,omitempty"`
 }
 
-// Validate checks that a Request has valid fields. For multiple
-// questions, ConfirmTitle and ConfirmDescription are required.
+// Validate checks that a Request can be shown. Ask normalizes a request
+// first, filling in what is merely missing or loose.
 func (r Request) Validate() error {
 	if len(r.Questions) == 0 {
 		return fmt.Errorf("at least one question is required")
@@ -102,9 +102,6 @@ func (q Question) Validate() error {
 	}
 	if len(q.Text) > MaxQuestionLength {
 		return fmt.Errorf("%s: text exceeds %d characters (got %d)", label, MaxQuestionLength, len(q.Text))
-	}
-	if q.Description == "" {
-		return fmt.Errorf("%s: description is required", label)
 	}
 	if len(q.Description) > MaxDescriptionLength {
 		return fmt.Errorf("%s: description exceeds %d characters (got %d)", label, MaxDescriptionLength, len(q.Description))
@@ -251,16 +248,7 @@ func (s *questionService) Ask(ctx context.Context, req Request) ([]Answer, error
 		}
 	}
 
-	// Apply defaults for multi-question confirm fields.
-	if len(req.Questions) >= 2 {
-		if req.ConfirmTitle == "" {
-			req.ConfirmTitle = "Ready to go?"
-		}
-		if req.ConfirmDescription == "" {
-			req.ConfirmDescription = "Review your answers above and confirm."
-		}
-	}
-
+	req.normalize()
 	if err := req.Validate(); err != nil {
 		return nil, err
 	}
