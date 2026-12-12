@@ -1111,6 +1111,8 @@ func (a *sessionAgent) Run(ctx context.Context, call SessionAgentCall) (result *
 		maxOutputTokens = &call.MaxOutputTokens
 	}
 	result, err = agent.Stream(genCtx, fantasy.AgentStreamCall{
+		// Streaming reads repair from the call, not the agent's options.
+		RepairToolCall:   repairToolCall,
 		Prompt:           modelContext + message.PromptWithTextAttachments(call.modelPrompt(), call.Attachments),
 		Files:            files,
 		Messages:         history,
