@@ -342,3 +342,49 @@ func TestProcessMultiEditWithCreationPartialFailure(t *testing.T) {
 	require.Len(t, meta.EditsFailed, 1)
 	require.Equal(t, 3, meta.EditsFailed[0].Index)
 }
+
+// TestEditToolBatchesEdits drives the edit tool with an edits list: all
+// edits apply together, a failing one writes nothing, and mixing the single
+// and batch forms is refused.
+func TestEditToolBatchesEdits(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	file := filepath.Join(dir, "a.txt")
+	require.NoError(t, os.WriteFile(file, []byte("one\ntwo\nthree\n"), 0o644))
+	tool := NewEditTool(nil, &mockPermissionService{}, &mockHistoryService{},
+		&mockEditFileTracker{lastRead: time.Now().Add(time.Hour)}, dir)
+
+	run := func(params EditParams) fantasy.ToolResponse {
+		resp := runToolForTest(t, tool, EditToolName, params)
+		return resp
+	}
+
+	resp := run(EditParams{FilePath: file, Edits: []MultiEditOperation{
+		{OldString: "one", NewString: "ONE"},
+		{OldString: "three", NewString: "THREE"},
+	}})
+	require.False(t, resp.IsError, resp.Content)
+	got, _ := os.ReadFile(file)
+	require.Equal(t, "ONE\ntwo\nTHREE\n", string(got))
+
+	resp = run(EditParams{FilePath: file, Edits: []MultiEditOperation{
+		{OldString: "two", NewString: "TWO"},
+		{OldString: "missing", NewString: "x"},
+	}})
+	require.True(t, resp.IsError)
+	got, _ = os.ReadFile(file)
+	require.Equal(t, "ONE\ntwo\nTHREE\n", string(got), "a failed batch writes nothing")
+
+	resp = run(EditParams{FilePath: file, OldString: "two", NewString: "2", Edits: []MultiEditOperation{{OldString: "ONE", NewString: "1"}}})
+	require.True(t, resp.IsError)
+	require.Contains(t, resp.Content, "not both")
+}
+
+// TestEditSchemaAllowsEditsOnly verifies a call with only edits passes
+// schema validation: old_string and new_string must not be required.
+func TestEditSchemaAllowsEditsOnly(t *testing.T) {
+	t.Parallel()
+	info := NewEditTool(nil, &mockPermissionService{}, &mockHistoryService{}, &mockEditFileTracker{}, t.TempDir()).Info()
+	require.Equal(t, []string{"file_path"}, info.Required)
+}

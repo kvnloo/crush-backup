@@ -23,9 +23,11 @@ import (
 
 type EditParams struct {
 	FilePath   string `json:"file_path" description:"The absolute path to the file to modify"`
-	OldString  string `json:"old_string" description:"The text to replace"`
-	NewString  string `json:"new_string" description:"The text to replace it with"`
+	OldString  string `json:"old_string,omitempty" description:"The text to replace (omit when using edits)"`
+	NewString  string `json:"new_string,omitempty" description:"The text to replace it with (omit when using edits)"`
 	ReplaceAll bool   `json:"replace_all,omitempty" description:"Replace all occurrences of old_string (default false)"`
+	// Edits batches several replacements into one call.
+	Edits []MultiEditOperation `json:"edits,omitempty" description:"Several replacements for this file, applied in order and all-or-nothing. Leave old_string and new_string empty when using it."`
 }
 
 type EditPermissionsParams struct {
@@ -78,11 +80,25 @@ func NewEditTool(
 
 			editCtx := editContext{ctx, permissions, files, filetracker, workingDir, root}
 
-			if params.OldString == "" {
+			switch {
+			case len(params.Edits) > 0:
+				if params.OldString != "" || params.NewString != "" {
+					return fantasy.NewTextErrorResponse("use either old_string/new_string or edits, not both"), nil
+				}
+				if err := validateEdits(params.Edits); err != nil {
+					return fantasy.NewTextErrorResponse(err.Error()), nil
+				}
+				batch := MultiEditParams{FilePath: params.FilePath, Edits: params.Edits}
+				if params.Edits[0].OldString == "" {
+					response, err = processMultiEditWithCreation(editCtx, batch, call)
+				} else {
+					response, err = processMultiEditExistingFile(editCtx, batch, call)
+				}
+			case params.OldString == "":
 				response, err = createNewFile(editCtx, params.FilePath, params.NewString, call)
-			} else if params.NewString == "" {
+			case params.NewString == "":
 				response, err = deleteContent(editCtx, params.FilePath, params.OldString, params.ReplaceAll, call)
-			} else {
+			default:
 				response, err = replaceContent(editCtx, params.FilePath, params.OldString, params.NewString, params.ReplaceAll, call)
 			}
 

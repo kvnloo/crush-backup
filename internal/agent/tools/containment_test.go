@@ -669,7 +669,7 @@ func TestEditAndMultiEditCreateThroughDanglingSymlinkOutsideWorkingDir(t *testin
 	require.Equal(t, target, reqs[0].Params.(EditPermissionsParams).FilePath)
 	require.Equal(t, "Create file "+target, reqs[0].Description)
 	require.Equal(t, target, reqs[1].Path)
-	require.Equal(t, target, reqs[1].Params.(MultiEditPermissionsParams).FilePath)
+	require.Equal(t, target, reqs[1].Params.(EditPermissionsParams).FilePath)
 	require.Contains(t, reqs[1].Description, target)
 	_, err = os.Stat(target)
 	require.True(t, os.IsNotExist(err), "denied edit created the target")

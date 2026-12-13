@@ -1,7 +1,6 @@
 package tools
 
 import (
-	"context"
 	_ "embed"
 	"fmt"
 	"log/slog"
@@ -10,11 +9,7 @@ import (
 
 	"charm.land/fantasy"
 	"github.com/charmbracelet/crush/internal/diff"
-	"github.com/charmbracelet/crush/internal/filepathext"
-	"github.com/charmbracelet/crush/internal/filetracker"
 	"github.com/charmbracelet/crush/internal/fsext"
-	"github.com/charmbracelet/crush/internal/history"
-	"github.com/charmbracelet/crush/internal/lsp"
 	"github.com/charmbracelet/crush/internal/permission"
 )
 
@@ -50,68 +45,9 @@ type MultiEditResponseMetadata struct {
 	EditsFailed  []FailedEdit `json:"edits_failed,omitempty"`
 }
 
+// MultiEditToolName names the retired multiedit tool, whose batches edit
+// now takes. Old transcripts still hold calls under this name.
 const MultiEditToolName = "multiedit"
-
-//go:embed multiedit.md
-var multieditDescription string
-
-func NewMultiEditTool(
-	lspManager *lsp.Manager,
-	permissions permission.Service,
-	files history.Service,
-	filetracker filetracker.Service,
-	workingDir string,
-) fantasy.AgentTool {
-	root := fsext.NewRoot(workingDir)
-	return fantasy.NewAgentTool(
-		MultiEditToolName,
-		multieditDescription,
-		func(ctx context.Context, params MultiEditParams, call fantasy.ToolCall) (fantasy.ToolResponse, error) {
-			if params.FilePath == "" {
-				return fantasy.NewTextErrorResponse("file_path is required"), nil
-			}
-
-			if len(params.Edits) == 0 {
-				return fantasy.NewTextErrorResponse("at least one edit operation is required"), nil
-			}
-
-			params.FilePath = filepathext.SmartJoin(workingDir, params.FilePath)
-
-			// Validate all edits before applying any
-			if err := validateEdits(params.Edits); err != nil {
-				return fantasy.NewTextErrorResponse(err.Error()), nil
-			}
-
-			var response fantasy.ToolResponse
-			var err error
-
-			editCtx := editContext{ctx, permissions, files, filetracker, workingDir, root}
-			// Handle file creation case (first edit has empty old_string)
-			if len(params.Edits) > 0 && params.Edits[0].OldString == "" {
-				response, err = processMultiEditWithCreation(editCtx, params, call)
-			} else {
-				response, err = processMultiEditExistingFile(editCtx, params, call)
-			}
-
-			if err != nil {
-				return response, err
-			}
-
-			if response.IsError {
-				return response, nil
-			}
-
-			// Notify LSP clients about the change
-			notifyLSPs(ctx, lspManager, params.FilePath)
-
-			// Wait for LSP diagnostics and add them to the response
-			text := fmt.Sprintf("<result>\n%s\n</result>\n", response.Content)
-			text += getDiagnostics(params.FilePath, lspManager)
-			response.Content = text
-			return response, nil
-		},
-	)
-}
 
 func validateEdits(edits []MultiEditOperation) error {
 	for i, edit := range edits {
@@ -179,10 +115,10 @@ func processMultiEditWithCreation(edit editContext, params MultiEditParams, call
 		SessionID:   sessionID,
 		Path:        scope,
 		ToolCallID:  call.ID,
-		ToolName:    MultiEditToolName,
+		ToolName:    EditToolName,
 		Action:      "write",
 		Description: description,
-		Params: MultiEditPermissionsParams{
+		Params: EditPermissionsParams{
 			FilePath:   shown,
 			OldContent: "",
 			NewContent: currentContent,
@@ -258,10 +194,10 @@ func processMultiEditExistingFile(edit editContext, params MultiEditParams, call
 		SessionID:   sessionID,
 		Path:        scope,
 		ToolCallID:  call.ID,
-		ToolName:    MultiEditToolName,
+		ToolName:    EditToolName,
 		Action:      "write",
 		Description: description,
-		Params: MultiEditPermissionsParams{
+		Params: EditPermissionsParams{
 			FilePath:   shown,
 			OldContent: oldContent,
 			NewContent: currentContent,
