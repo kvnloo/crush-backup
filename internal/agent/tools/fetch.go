@@ -1,8 +1,10 @@
 package tools
 
 import (
+	"cmp"
 	"context"
 	_ "embed"
+	"encoding/json"
 	"fmt"
 	"html/template"
 	"io"
@@ -47,6 +49,10 @@ func NewFetchTool(permissions permission.Service, workingDir string, client *htt
 		client = DefaultHTTPClient(30 * time.Second)
 	}
 
+	// Saving to a file is the retired download tool, which still owns the
+	// streaming write and its permission prompt.
+	download := NewDownloadTool(permissions, workingDir, client)
+
 	return fantasy.NewParallelAgentTool(
 		FetchToolName,
 		fetchDescription(),
@@ -54,8 +60,16 @@ func NewFetchTool(permissions permission.Service, workingDir string, client *htt
 			if params.URL == "" {
 				return fantasy.NewTextErrorResponse("URL parameter is required"), nil
 			}
+			if params.FilePath != "" {
+				input, err := json.Marshal(DownloadParams{URL: params.URL, FilePath: params.FilePath, Timeout: params.Timeout})
+				if err != nil {
+					return fantasy.ToolResponse{}, err
+				}
+				call.Input = string(input)
+				return download.Run(ctx, call)
+			}
 
-			format := strings.ToLower(params.Format)
+			format := strings.ToLower(cmp.Or(params.Format, "markdown"))
 			if format != "text" && format != "markdown" && format != "html" {
 				return fantasy.NewTextErrorResponse("Format must be one of: text, markdown, html"), nil
 			}
@@ -78,7 +92,7 @@ func NewFetchTool(permissions permission.Service, workingDir string, client *htt
 					ToolName:    FetchToolName,
 					Action:      "fetch",
 					Description: fmt.Sprintf("Fetch content from URL: %s", params.URL),
-					Params:      FetchPermissionsParams(params),
+					Params:      FetchPermissionsParams{URL: params.URL, Format: format, Timeout: params.Timeout},
 				},
 			)
 			if err != nil {
