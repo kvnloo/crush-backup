@@ -114,6 +114,9 @@ type ToolRenderOpts struct {
 	Status          ToolStatus
 	// Elapsed is how long the call has run, or zero when that is unknown.
 	Elapsed time.Duration
+	// WaitingFor is how long the call has waited for permission, or zero
+	// while it is not waiting.
+	WaitingFor time.Duration
 	// LiveOutput is output streamed while the tool runs, shown instead of
 	// the result until the tool finishes.
 	LiveOutput string
@@ -412,9 +415,10 @@ func (t *baseToolMessageItem) Advance() bool {
 }
 
 // timerKey returns the time-dependent text a running tool can draw
-// without its spinner: its own elapsed time and the turn's.
+// without its spinner: its own elapsed and waited time, and the turn's.
 func (t *baseToolMessageItem) timerKey() string {
-	return common.FormatDuration(t.elapsed()) + "|" + t.turnTimer.text()
+	return common.FormatDuration(t.elapsed()) + "|" + common.FormatDuration(t.waitingFor()) +
+		"|" + t.turnTimer.text()
 }
 
 // renderStale reports whether a running tool's last render may no longer
@@ -484,6 +488,7 @@ func (t *baseToolMessageItem) renderTool(width int) string {
 		IsSpinning:      t.isSpinning(),
 		Status:          t.computeStatus(),
 		Elapsed:         t.elapsed(),
+		WaitingFor:      t.waitingFor(),
 		LiveOutput:      t.liveOutput,
 	})
 }
@@ -552,7 +557,18 @@ func (t *baseToolMessageItem) elapsed() time.Duration {
 	return common.ElapsedSince(time.UnixMilli(start), time.UnixMilli(end))
 }
 
-// toolTimerThreshold is how long a call must run before its header shows took=.
+// waitingFor returns how long the call has waited for permission, from its
+// recorded start to now. Zero when it is not waiting or never started.
+func (t *baseToolMessageItem) waitingFor() time.Duration {
+	start := t.toolCall.StartedAtMs
+	if t.status != ToolStatusAwaitingPermission || start == 0 {
+		return 0
+	}
+	return common.ElapsedSince(time.UnixMilli(start), time.Now())
+}
+
+// toolTimerThreshold is how long a call must run, or wait for permission,
+// before it shows how long.
 const toolTimerThreshold = 2 * time.Second
 
 // SetResult sets the tool result associated with this message item.
@@ -775,6 +791,9 @@ func toolStateBlock(sty *styles.Styles, opts *ToolRenderOpts, width int, header 
 		msg = sty.Tool.StateCancelled.Render("Canceled.")
 	case ToolStatusAwaitingPermission:
 		msg = sty.Tool.StateWaiting.Render("Requesting permission...")
+		if opts.WaitingFor >= toolTimerThreshold {
+			msg += " " + common.FormatDuration(opts.WaitingFor)
+		}
 	case ToolStatusRunning:
 		return header, true
 	default:
