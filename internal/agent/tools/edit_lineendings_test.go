@@ -109,22 +109,9 @@ func TestEditToolsPreserveLineEndings(t *testing.T) {
 			t.Run("edit/"+name, func(t *testing.T) {
 				t.Parallel()
 				edit, filePath := setup(t, initial)
-				resp, err := replaceContent(edit, filePath, e.old, e.new, false, call)
+				resp, err := editFile(edit, filePath, []MultiEditOperation{{OldString: e.old, NewString: e.new}}, call)
 				require.NoError(t, err)
 				var meta EditResponseMetadata
-				require.NoError(t, json.Unmarshal([]byte(resp.Metadata), &meta))
-				check(t, filePath, resp, meta.OldContent, meta.NewContent)
-			})
-
-			t.Run("multiedit/"+name, func(t *testing.T) {
-				t.Parallel()
-				edit, filePath := setup(t, initial)
-				resp, err := processMultiEditExistingFile(edit, MultiEditParams{
-					FilePath: filePath,
-					Edits:    []MultiEditOperation{{OldString: e.old, NewString: e.new}},
-				}, call)
-				require.NoError(t, err)
-				var meta MultiEditResponseMetadata
 				require.NoError(t, json.Unmarshal([]byte(resp.Metadata), &meta))
 				check(t, filePath, resp, meta.OldContent, meta.NewContent)
 			})
@@ -135,7 +122,7 @@ func TestEditToolsPreserveLineEndings(t *testing.T) {
 			t.Run("delete/"+name, func(t *testing.T) {
 				t.Parallel()
 				edit, filePath := setup(t, initial)
-				resp, err := deleteContent(edit, filePath, e.old, false, call)
+				resp, err := editFile(edit, filePath, []MultiEditOperation{{OldString: e.old}}, call)
 				require.NoError(t, err)
 				var meta EditResponseMetadata
 				require.NoError(t, json.Unmarshal([]byte(resp.Metadata), &meta))
