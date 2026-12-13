@@ -17,6 +17,10 @@ func TestOllamaEnricher(t *testing.T) {
 	t.Run("populates context window from /api/show", func(t *testing.T) {
 		t.Parallel()
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/api/ps" {
+				json.NewEncoder(w).Encode(ollamaPsResponse{})
+				return
+			}
 			require.Equal(t, "/api/show", r.URL.Path)
 			require.Equal(t, http.MethodPost, r.Method)
 
@@ -205,4 +209,35 @@ func TestExtractContextLength(t *testing.T) {
 			require.Equal(t, tt.expected, extractContextLength(tt.info))
 		})
 	}
+}
+
+// TestOllamaEnricherPrefersRunningContext verifies that the window Ollama
+// actually runs wins over the trained maximum: a loaded model's /api/ps
+// entry first, then a fixed serving_context_length. A machine with little
+// VRAM runs 4096 by default even for a model trained on 32768, and a prompt
+// past that silently loses its start, system prompt included.
+func TestOllamaEnricherPrefersRunningContext(t *testing.T) {
+	t.Parallel()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/api/ps" {
+			w.Write([]byte(`{"models":[{"name":"loaded:latest","model":"loaded:latest","context_length":4096}]}`))
+			return
+		}
+		var req map[string]string
+		json.NewDecoder(r.Body).Decode(&req)
+		resp := ollamaShowResponse{ModelInfo: map[string]any{"qwen2.context_length": float64(32768)}}
+		if req["model"] == "fixed" {
+			resp.ServingContextLength = 8192
+		}
+		json.NewEncoder(w).Encode(resp)
+	}))
+	defer srv.Close()
+
+	models := []catwalk.Model{{ID: "loaded"}, {ID: "fixed"}, {ID: "unloaded"}}
+	got, err := (&ollamaEnricher{}).EnrichModels(t.Context(), Config{BaseURL: srv.URL + "/v1"}, &mockResolver{}, models)
+	require.NoError(t, err)
+	require.Equal(t, int64(4096), got[0].ContextWindow, "a loaded model reports its running window")
+	require.Equal(t, int64(8192), got[1].ContextWindow, "a fixed serving window beats the trained maximum")
+	require.Equal(t, int64(32768), got[2].ContextWindow, "with nothing better, the trained maximum")
 }

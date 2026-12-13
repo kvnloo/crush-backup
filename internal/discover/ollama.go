@@ -1,6 +1,7 @@
 package discover
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"log/slog"
@@ -21,6 +22,20 @@ func init() {
 type ollamaShowResponse struct {
 	ModelInfo    map[string]any `json:"model_info"`
 	Capabilities []string       `json:"capabilities"`
+	// ServingContextLength is the window Ollama will actually run when it
+	// is fixed by OLLAMA_CONTEXT_LENGTH or a Modelfile; empty when Ollama
+	// picks one from VRAM at load time.
+	ServingContextLength int64 `json:"serving_context_length"`
+}
+
+// ollamaPsResponse mirrors GET /api/ps, which reports the window each
+// loaded model is running with.
+type ollamaPsResponse struct {
+	Models []struct {
+		Name          string `json:"name"`
+		Model         string `json:"model"`
+		ContextLength int64  `json:"context_length"`
+	} `json:"models"`
 }
 
 // ollamaEnricher fetches model metadata from Ollama's /api/show
@@ -70,14 +85,23 @@ func (e *ollamaEnricher) EnrichModels(ctx context.Context, cfg Config, resolver 
 				return
 			}
 
+			contextLength := showResp.ServingContextLength
+			if contextLength <= 0 {
+				// The trained maximum, which Ollama may run well below.
+				contextLength = extractContextLength(showResp.ModelInfo)
+			}
 			results[ri] = result{
 				index:         idx,
-				contextLength: extractContextLength(showResp.ModelInfo),
+				contextLength: contextLength,
 				noTools:       lacksTools(showResp.Capabilities),
 			}
 		})
 	}
 	wg.Wait()
+
+	// A loaded model's running window beats anything else: Ollama's own
+	// default can be far below the trained maximum on smaller machines.
+	running := loadedContextLengths(ctx, cfg, resolver)
 
 	var dropped []int
 	for _, r := range results {
@@ -88,7 +112,9 @@ func (e *ollamaEnricher) EnrichModels(ctx context.Context, cfg Config, resolver 
 			dropped = append(dropped, r.index)
 			continue
 		}
-		if r.contextLength > 0 {
+		if n := running[ollamaModelKey(models[r.index].ID)]; n > 0 {
+			models[r.index].ContextWindow = n
+		} else if r.contextLength > 0 {
 			models[r.index].ContextWindow = r.contextLength
 		}
 	}
@@ -102,6 +128,34 @@ func (e *ollamaEnricher) EnrichModels(ctx context.Context, cfg Config, resolver 
 		}
 	}
 	return kept, nil
+}
+
+// loadedContextLengths returns the running context window of each model
+// Ollama has loaded, keyed by ollamaModelKey. Failures return nothing.
+func loadedContextLengths(ctx context.Context, cfg Config, resolver Resolver) map[string]int64 {
+	resp, err := doRequest(ctx, http.MethodGet, stripV1Suffix(cfg.BaseURL), "/api/ps",
+		cfg.APIKey, cfg.ExtraHeaders, resolver, nil)
+	if err != nil {
+		return nil
+	}
+	defer resp.Body.Close()
+	var ps ollamaPsResponse
+	if json.NewDecoder(resp.Body).Decode(&ps) != nil {
+		return nil
+	}
+	out := make(map[string]int64, len(ps.Models))
+	for _, m := range ps.Models {
+		if m.ContextLength > 0 {
+			out[ollamaModelKey(cmp.Or(m.Model, m.Name))] = m.ContextLength
+		}
+	}
+	return out
+}
+
+// ollamaModelKey names a model the same whether or not ":latest" is
+// spelled out, as Ollama treats both as one.
+func ollamaModelKey(id string) string {
+	return strings.TrimSuffix(id, ":latest")
 }
 
 // lacksTools reports whether Ollama's capabilities for a model say it
