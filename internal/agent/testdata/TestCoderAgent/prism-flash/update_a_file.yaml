@@ -158,7 +158,7 @@ interactions:
     proto: HTTP/1.1
     proto_major: 1
     proto_minor: 1
-    content_length: 17482
+    content_length: 17454
     host: ""
     body: "{\"max_tokens\":10000,\"messages\":[{\"content\":\"You are Crush, a powerful
       AI Assistant that runs in the CLI.\\n\\n\\u003ccritical_rules\\u003e\\nThese
@@ -342,8 +342,8 @@ interactions:
       timeout in seconds (max 120)\",\"type\":\"integer\"}},\"required\":[\"query\"],\"type\":\"object\"},\"strict\":false},\"type\":\"function\"},{\"function\":{\"description\":\"Read
       a file by path with line numbers; supports offset and line limit (default 200,
       max 200KB returned file content section); renders images (PNG, JPEG, GIF, WebP);
-      use ls for directories.\\n\",\"name\":\"view\",\"parameters\":{\"properties\":{\"file_path\":{\"type\":\"string\"},\"limit\":{\"description\":\"Default
-      200\",\"type\":\"integer\"},\"offset\":{\"description\":\"0-based start line\",\"type\":\"integer\"}},\"required\":[\"file_path\"],\"type\":\"object\"},\"strict\":false},\"type\":\"function\"},{\"function\":{\"description\":\"Create
+      use ls for directories.\\n\",\"name\":\"view\",\"parameters\":{\"properties\":{\"file_path\":{\"type\":\"string\"},\"limit\":{\"type\":\"integer\"},\"offset\":{\"description\":\"0-based
+      start line\",\"type\":\"integer\"}},\"required\":[\"file_path\"],\"type\":\"object\"},\"strict\":false},\"type\":\"function\"},{\"function\":{\"description\":\"Create
       or overwrite a file with given content; auto-creates parent dirs. Cannot append.
       Read the file first to avoid conflicts. For surgical changes use edit.\",\"name\":\"write\",\"parameters\":{\"properties\":{\"content\":{\"type\":\"string\"},\"file_path\":{\"type\":\"string\"}},\"required\":[\"file_path\",\"content\"],\"type\":\"object\"},\"strict\":false},\"type\":\"function\"}]}"
     headers:
@@ -411,7 +411,7 @@ interactions:
     proto: HTTP/1.1
     proto_major: 1
     proto_minor: 1
-    content_length: 17912
+    content_length: 17884
     host: ""
     body: "{\"max_tokens\":10000,\"messages\":[{\"content\":\"You are Crush, a powerful
       AI Assistant that runs in the CLI.\\n\\n\\u003ccritical_rules\\u003e\\nThese
@@ -599,8 +599,8 @@ interactions:
       timeout in seconds (max 120)\",\"type\":\"integer\"}},\"required\":[\"query\"],\"type\":\"object\"},\"strict\":false},\"type\":\"function\"},{\"function\":{\"description\":\"Read
       a file by path with line numbers; supports offset and line limit (default 200,
       max 200KB returned file content section); renders images (PNG, JPEG, GIF, WebP);
-      use ls for directories.\\n\",\"name\":\"view\",\"parameters\":{\"properties\":{\"file_path\":{\"type\":\"string\"},\"limit\":{\"description\":\"Default
-      200\",\"type\":\"integer\"},\"offset\":{\"description\":\"0-based start line\",\"type\":\"integer\"}},\"required\":[\"file_path\"],\"type\":\"object\"},\"strict\":false},\"type\":\"function\"},{\"function\":{\"description\":\"Create
+      use ls for directories.\\n\",\"name\":\"view\",\"parameters\":{\"properties\":{\"file_path\":{\"type\":\"string\"},\"limit\":{\"type\":\"integer\"},\"offset\":{\"description\":\"0-based
+      start line\",\"type\":\"integer\"}},\"required\":[\"file_path\"],\"type\":\"object\"},\"strict\":false},\"type\":\"function\"},{\"function\":{\"description\":\"Create
       or overwrite a file with given content; auto-creates parent dirs. Cannot append.
       Read the file first to avoid conflicts. For surgical changes use edit.\",\"name\":\"write\",\"parameters\":{\"properties\":{\"content\":{\"type\":\"string\"},\"file_path\":{\"type\":\"string\"}},\"required\":[\"file_path\",\"content\"],\"type\":\"object\"},\"strict\":false},\"type\":\"function\"}]}"
     headers:
@@ -666,7 +666,7 @@ interactions:
     proto: HTTP/1.1
     proto_major: 1
     proto_minor: 1
-    content_length: 18438
+    content_length: 18410
     host: ""
     body: "{\"max_tokens\":10000,\"messages\":[{\"content\":\"You are Crush, a powerful
       AI Assistant that runs in the CLI.\\n\\n\\u003ccritical_rules\\u003e\\nThese
@@ -858,8 +858,8 @@ interactions:
       timeout in seconds (max 120)\",\"type\":\"integer\"}},\"required\":[\"query\"],\"type\":\"object\"},\"strict\":false},\"type\":\"function\"},{\"function\":{\"description\":\"Read
       a file by path with line numbers; supports offset and line limit (default 200,
       max 200KB returned file content section); renders images (PNG, JPEG, GIF, WebP);
-      use ls for directories.\\n\",\"name\":\"view\",\"parameters\":{\"properties\":{\"file_path\":{\"type\":\"string\"},\"limit\":{\"description\":\"Default
-      200\",\"type\":\"integer\"},\"offset\":{\"description\":\"0-based start line\",\"type\":\"integer\"}},\"required\":[\"file_path\"],\"type\":\"object\"},\"strict\":false},\"type\":\"function\"},{\"function\":{\"description\":\"Create
+      use ls for directories.\\n\",\"name\":\"view\",\"parameters\":{\"properties\":{\"file_path\":{\"type\":\"string\"},\"limit\":{\"type\":\"integer\"},\"offset\":{\"description\":\"0-based
+      start line\",\"type\":\"integer\"}},\"required\":[\"file_path\"],\"type\":\"object\"},\"strict\":false},\"type\":\"function\"},{\"function\":{\"description\":\"Create
       or overwrite a file with given content; auto-creates parent dirs. Cannot append.
       Read the file first to avoid conflicts. For surgical changes use edit.\",\"name\":\"write\",\"parameters\":{\"properties\":{\"content\":{\"type\":\"string\"},\"file_path\":{\"type\":\"string\"}},\"required\":[\"file_path\",\"content\"],\"type\":\"object\"},\"strict\":false},\"type\":\"function\"}]}"
     headers:
@@ -967,7 +967,7 @@ interactions:
     proto: HTTP/1.1
     proto_major: 1
     proto_minor: 1
-    content_length: 19133
+    content_length: 19105
     host: ""
     body: "{\"max_tokens\":10000,\"messages\":[{\"content\":\"You are Crush, a powerful
       AI Assistant that runs in the CLI.\\n\\n\\u003ccritical_rules\\u003e\\nThese
@@ -1165,8 +1165,8 @@ interactions:
       timeout in seconds (max 120)\",\"type\":\"integer\"}},\"required\":[\"query\"],\"type\":\"object\"},\"strict\":false},\"type\":\"function\"},{\"function\":{\"description\":\"Read
       a file by path with line numbers; supports offset and line limit (default 200,
       max 200KB returned file content section); renders images (PNG, JPEG, GIF, WebP);
-      use ls for directories.\\n\",\"name\":\"view\",\"parameters\":{\"properties\":{\"file_path\":{\"type\":\"string\"},\"limit\":{\"description\":\"Default
-      200\",\"type\":\"integer\"},\"offset\":{\"description\":\"0-based start line\",\"type\":\"integer\"}},\"required\":[\"file_path\"],\"type\":\"object\"},\"strict\":false},\"type\":\"function\"},{\"function\":{\"description\":\"Create
+      use ls for directories.\\n\",\"name\":\"view\",\"parameters\":{\"properties\":{\"file_path\":{\"type\":\"string\"},\"limit\":{\"type\":\"integer\"},\"offset\":{\"description\":\"0-based
+      start line\",\"type\":\"integer\"}},\"required\":[\"file_path\"],\"type\":\"object\"},\"strict\":false},\"type\":\"function\"},{\"function\":{\"description\":\"Create
       or overwrite a file with given content; auto-creates parent dirs. Cannot append.
       Read the file first to avoid conflicts. For surgical changes use edit.\",\"name\":\"write\",\"parameters\":{\"properties\":{\"content\":{\"type\":\"string\"},\"file_path\":{\"type\":\"string\"}},\"required\":[\"file_path\",\"content\"],\"type\":\"object\"},\"strict\":false},\"type\":\"function\"}]}"
     headers:
@@ -1240,7 +1240,7 @@ interactions:
     proto: HTTP/1.1
     proto_major: 1
     proto_minor: 1
-    content_length: 19661
+    content_length: 19633
     host: ""
     body: "{\"max_tokens\":10000,\"messages\":[{\"content\":\"You are Crush, a powerful
       AI Assistant that runs in the CLI.\\n\\n\\u003ccritical_rules\\u003e\\nThese
@@ -1442,8 +1442,8 @@ interactions:
       timeout in seconds (max 120)\",\"type\":\"integer\"}},\"required\":[\"query\"],\"type\":\"object\"},\"strict\":false},\"type\":\"function\"},{\"function\":{\"description\":\"Read
       a file by path with line numbers; supports offset and line limit (default 200,
       max 200KB returned file content section); renders images (PNG, JPEG, GIF, WebP);
-      use ls for directories.\\n\",\"name\":\"view\",\"parameters\":{\"properties\":{\"file_path\":{\"type\":\"string\"},\"limit\":{\"description\":\"Default
-      200\",\"type\":\"integer\"},\"offset\":{\"description\":\"0-based start line\",\"type\":\"integer\"}},\"required\":[\"file_path\"],\"type\":\"object\"},\"strict\":false},\"type\":\"function\"},{\"function\":{\"description\":\"Create
+      use ls for directories.\\n\",\"name\":\"view\",\"parameters\":{\"properties\":{\"file_path\":{\"type\":\"string\"},\"limit\":{\"type\":\"integer\"},\"offset\":{\"description\":\"0-based
+      start line\",\"type\":\"integer\"}},\"required\":[\"file_path\"],\"type\":\"object\"},\"strict\":false},\"type\":\"function\"},{\"function\":{\"description\":\"Create
       or overwrite a file with given content; auto-creates parent dirs. Cannot append.
       Read the file first to avoid conflicts. For surgical changes use edit.\",\"name\":\"write\",\"parameters\":{\"properties\":{\"content\":{\"type\":\"string\"},\"file_path\":{\"type\":\"string\"}},\"required\":[\"file_path\",\"content\"],\"type\":\"object\"},\"strict\":false},\"type\":\"function\"}]}"
     headers:
