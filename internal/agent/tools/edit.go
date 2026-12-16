@@ -132,7 +132,7 @@ func createNewFile(edit editContext, filePath, content string, call fantasy.Tool
 		content,
 		strings.TrimPrefix(filePath, edit.workingDir),
 	)
-	shown, scope, _ := edit.root.Scope(filePath)
+	shown, scope, inside := edit.root.Scope(filePath)
 	p, err := edit.permissions.Request(
 		edit.ctx,
 		permission.CreatePermissionRequest{
@@ -159,6 +159,12 @@ func createNewFile(edit editContext, filePath, content string, call fantasy.Tool
 			Additions:  additions,
 			Removals:   removals,
 		}), nil
+	}
+
+	// Re-check the path after approval: a directory swapped for a symlink
+	// while the prompt was open must not redirect the write.
+	if err := revalidateWritePath(edit.root, filePath, scope, inside); err != nil {
+		return fantasy.NewTextErrorResponse(err.Error()), nil
 	}
 
 	if err = writeFileWithParents(filePath, []byte(content)); err != nil {
@@ -402,7 +408,7 @@ func deleteContent(edit editContext, filePath, oldString string, replaceAll bool
 		strings.TrimPrefix(filePath, edit.workingDir),
 	)
 
-	shown, scope, _ := edit.root.Scope(filePath)
+	shown, scope, inside := edit.root.Scope(filePath)
 	p, err := edit.permissions.Request(
 		edit.ctx,
 		permission.CreatePermissionRequest{
@@ -432,6 +438,12 @@ func deleteContent(edit editContext, filePath, oldString string, replaceAll bool
 	}
 
 	writeContent := restoreLineEndings(rawContent, oldContent, newContent)
+
+	// Re-check the path after approval: a directory swapped for a symlink
+	// while the prompt was open must not redirect the write.
+	if err := revalidateWritePath(edit.root, filePath, scope, inside); err != nil {
+		return fantasy.NewTextErrorResponse(err.Error()), nil
+	}
 
 	if err := commitFileChange(edit, sessionID, filePath, rawContent, writeContent); err != nil {
 		return fantasy.NewTextErrorResponse(fmt.Sprintf("Failed to write file: %s", err)), nil
@@ -477,7 +489,7 @@ func replaceContent(edit editContext, filePath, oldString, newString string, rep
 		strings.TrimPrefix(filePath, edit.workingDir),
 	)
 
-	shown, scope, _ := edit.root.Scope(filePath)
+	shown, scope, inside := edit.root.Scope(filePath)
 	p, err := edit.permissions.Request(
 		edit.ctx,
 		permission.CreatePermissionRequest{
@@ -507,6 +519,12 @@ func replaceContent(edit editContext, filePath, oldString, newString string, rep
 	}
 
 	writeContent := restoreLineEndings(rawContent, oldContent, result)
+
+	// Re-check the path after approval: a directory swapped for a symlink
+	// while the prompt was open must not redirect the write.
+	if err := revalidateWritePath(edit.root, filePath, scope, inside); err != nil {
+		return fantasy.NewTextErrorResponse(err.Error()), nil
+	}
 
 	if err := commitFileChange(edit, sessionID, filePath, rawContent, writeContent); err != nil {
 		return fantasy.NewTextErrorResponse(fmt.Sprintf("Failed to write file: %s", err)), nil
