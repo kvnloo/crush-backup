@@ -177,7 +177,7 @@ func processMultiEditWithCreation(edit editContext, params MultiEditParams, call
 	// Check permissions
 	_, additions, removals := diff.GenerateDiff("", currentContent, strings.TrimPrefix(params.FilePath, edit.workingDir))
 
-	shown, scope, _ := edit.root.Scope(params.FilePath)
+	shown, scope, inside := edit.root.Scope(params.FilePath)
 	editsApplied := len(params.Edits) - len(failedEdits)
 	var description string
 	if len(failedEdits) > 0 {
@@ -210,6 +210,12 @@ func processMultiEditWithCreation(edit editContext, params MultiEditParams, call
 			EditsApplied: editsApplied,
 			EditsFailed:  failedEdits,
 		}), nil
+	}
+
+	// Re-check the path after approval: a directory swapped for a symlink
+	// while the prompt was open must not redirect the write.
+	if err := revalidateWritePath(edit.root, params.FilePath, scope, inside); err != nil {
+		return fantasy.NewTextErrorResponse(err.Error()), nil
 	}
 
 	if err = writeFileWithParents(params.FilePath, []byte(currentContent)); err != nil {
@@ -287,7 +293,7 @@ func processMultiEditExistingFile(edit editContext, params MultiEditParams, call
 	// Generate diff and check permissions
 	_, additions, removals := diff.GenerateDiff(oldContent, currentContent, strings.TrimPrefix(params.FilePath, edit.workingDir))
 
-	shown, scope, _ := edit.root.Scope(params.FilePath)
+	shown, scope, inside := edit.root.Scope(params.FilePath)
 	editsApplied := len(params.Edits) - len(failedEdits)
 	var description string
 	if len(failedEdits) > 0 {
@@ -323,6 +329,12 @@ func processMultiEditExistingFile(edit editContext, params MultiEditParams, call
 	}
 
 	writeContent := restoreLineEndings(rawContent, oldContent, currentContent)
+
+	// Re-check the path after approval: a directory swapped for a symlink
+	// while the prompt was open must not redirect the write.
+	if err := revalidateWritePath(edit.root, params.FilePath, scope, inside); err != nil {
+		return fantasy.NewTextErrorResponse(err.Error()), nil
+	}
 
 	if err := commitFileChange(edit, sessionID, params.FilePath, rawContent, writeContent); err != nil {
 		return fantasy.NewTextErrorResponse(fmt.Sprintf("Failed to write file: %s", err)), nil
