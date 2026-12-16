@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"runtime/debug"
 	"slices"
 	"strconv"
 	"strings"
@@ -392,6 +393,12 @@ type UI struct {
 	// never applied and the nested transcripts it reads after the apply
 	// do not lose the events that arrive meanwhile.
 	sessionLoad sessionLoad
+
+	// freeOSMemory returns freed memory to the OS after the chat items are
+	// replaced (debug.FreeOSMemory outside tests). memReleaseSeq numbers
+	// the scheduled releases so only the latest one runs.
+	freeOSMemory  func()
+	memReleaseSeq uint64
 
 	// pendingBangCommand holds a shell command that was issued before
 	// the session finished loading. The loadSessionMsg handler creates
@@ -777,6 +784,7 @@ func New(com *common.Common, initialSessionID string, continueLast bool) *UI {
 		notifyBackend:       notification.NoopBackend{},
 		notifyWindowFocused: true,
 		initialSessionID:    initialSessionID,
+		freeOSMemory:        debug.FreeOSMemory,
 		continueLastSession: continueLast,
 		skillStates:         skills.GetLatestStates(),
 	}
@@ -1287,6 +1295,7 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if cmd := m.setSessionMessagesWithBusy(msgs, msg.dispatchBusy); cmd != nil {
 			cmds = append(cmds, cmd)
 		}
+		cmds = append(cmds, m.scheduleMemRelease())
 		// The nested agent transcripts are read now, after the transcript
 		// is up, and attached when they land.
 		if cmd := m.loadNestedTranscriptsCmd(msgs); cmd != nil {
@@ -1312,6 +1321,9 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.historyReset()
 		cmds = append(cmds, m.loadPromptHistory())
 		m.updateLayoutAndSize()
+
+	case memReleaseMsg:
+		cmds = append(cmds, m.releaseMemory(msg))
 
 	case nestedTranscriptsMsg:
 		if cmd := m.applyNestedTranscripts(msg); cmd != nil {
@@ -7987,6 +7999,7 @@ func (m *UI) newSession() tea.Cmd {
 		},
 		m.loadPromptHistory(),
 		m.reportCurrentSession(""),
+		m.scheduleMemRelease(),
 	)
 }
 
