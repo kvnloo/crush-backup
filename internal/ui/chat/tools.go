@@ -1375,14 +1375,21 @@ func formatSize(bytes int) string {
 	}
 }
 
-// toolOutputDiffContent renders a diff between old and new content.
-func toolOutputDiffContent(sty *styles.Styles, file, oldContent, newContent string, width int, expanded bool) string {
-	bodyWidth := width - toolBodyLeftPaddingTotal
+// fileDiff returns a diff formatter for a change to file that its tool
+// result keeps as a unified diff or, in sessions saved before that, as the
+// whole file before and after.
+func fileDiff(sty *styles.Styles, file, patch, oldContent, newContent string) *diffview.DiffView {
+	formatter := common.DiffFormatter(sty)
+	if patch != "" {
+		return formatter.Patch(file, patch)
+	}
+	return formatter.Before(file, oldContent).After(file, newContent)
+}
 
-	formatter := common.DiffFormatter(sty).
-		Before(file, oldContent).
-		After(file, newContent).
-		Width(bodyWidth)
+// toolOutputDiffContent renders the change formatter holds.
+func toolOutputDiffContent(sty *styles.Styles, formatter *diffview.DiffView, width int, expanded bool) string {
+	bodyWidth := width - toolBodyLeftPaddingTotal
+	formatter = formatter.Width(bodyWidth)
 
 	// Use split view for wide terminals.
 	if width > maxTextWidth {
@@ -1439,9 +1446,7 @@ func formatNonZero(value int) string {
 func toolOutputMultiEditDiffContent(sty *styles.Styles, file string, meta tools.MultiEditResponseMetadata, totalEdits, width int, expanded bool) string {
 	bodyWidth := width - toolBodyLeftPaddingTotal
 
-	formatter := common.DiffFormatter(sty).
-		Before(file, meta.OldContent).
-		After(file, meta.NewContent).
+	formatter := fileDiff(sty, file, meta.Diff, meta.OldContent, meta.NewContent).
 		Width(bodyWidth)
 
 	// Use split view for wide terminals.
@@ -1924,12 +1929,12 @@ func (t *baseToolMessageItem) formatEditResultForCopy() string {
 
 	var result strings.Builder
 
-	if meta.OldContent != "" || meta.NewContent != "" {
+	if meta.Diff != "" || meta.OldContent != "" || meta.NewContent != "" {
 		fileName := params.FilePath
 		if fileName != "" {
 			fileName = fsext.PrettyPath(fileName)
 		}
-		diffContent, additions, removals := diff.GenerateDiff(meta.OldContent, meta.NewContent, fileName)
+		diffContent, additions, removals := editDiffForCopy(fileName, meta.Diff, meta.OldContent, meta.NewContent, meta.Additions, meta.Removals)
 
 		fmt.Fprintf(&result, "Changes: +%d -%d\n", additions, removals)
 		result.WriteString("```diff\n")
@@ -1958,12 +1963,12 @@ func (t *baseToolMessageItem) formatMultiEditResultForCopy() string {
 	json.Unmarshal([]byte(t.toolCall.Input), &params)
 
 	var result strings.Builder
-	if meta.OldContent != "" || meta.NewContent != "" {
+	if meta.Diff != "" || meta.OldContent != "" || meta.NewContent != "" {
 		fileName := params.FilePath
 		if fileName != "" {
 			fileName = fsext.PrettyPath(fileName)
 		}
-		diffContent, additions, removals := diff.GenerateDiff(meta.OldContent, meta.NewContent, fileName)
+		diffContent, additions, removals := editDiffForCopy(fileName, meta.Diff, meta.OldContent, meta.NewContent, meta.Additions, meta.Removals)
 
 		fmt.Fprintf(&result, "Changes: +%d -%d\n", additions, removals)
 		result.WriteString("```diff\n")
@@ -1972,6 +1977,16 @@ func (t *baseToolMessageItem) formatMultiEditResultForCopy() string {
 	}
 
 	return result.String()
+}
+
+// editDiffForCopy returns the unified diff of an edit to fileName and its
+// counts, labelled as diff.GenerateDiff labels it, from the diff the result
+// keeps or, in sessions saved before that, the whole file before and after.
+func editDiffForCopy(fileName, patch, oldContent, newContent string, additions, removals int) (string, int, int) {
+	if patch == "" {
+		return diff.GenerateDiff(oldContent, newContent, fileName)
+	}
+	return diff.Relabel(patch, fileName), additions, removals
 }
 
 // formatWriteResultForCopy formats write tool results for clipboard.
