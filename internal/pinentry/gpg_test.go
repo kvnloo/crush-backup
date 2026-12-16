@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/charmbracelet/crush/internal/credprompt"
 	"github.com/stretchr/testify/require"
 )
 
@@ -45,13 +46,15 @@ func testOptions(mode string, stdin string, args ...string) RunOptions {
 // recordingPrompter records requests and returns a fixed secret.
 type recordingPrompter struct {
 	calls   int
+	scopes  []string
 	reqs    []PromptRequest
 	secrets []string
 }
 
 func (r *recordingPrompter) prompter() Prompter {
-	return func(ctx context.Context, req PromptRequest) (string, error) {
+	return func(ctx context.Context, scope string, req PromptRequest) (string, error) {
 		r.calls++
+		r.scopes = append(r.scopes, scope)
 		r.reqs = append(r.reqs, req)
 		secret := "secret"
 		if len(r.secrets) > r.calls-1 {
@@ -143,11 +146,30 @@ func TestRunnerCachesAndForgetsRejectedSecret(t *testing.T) {
 
 	// A cached secret GPG rejects is dropped even if the user then
 	// cancels: replaying a stale PIN would burn the card's retries.
-	r.cache.set("ABC123", "stale")
-	r.Prompter = func(context.Context, PromptRequest) (string, error) { return "", ErrCancelled }
+	r.cache.set("\x00ABC123", "stale")
+	r.Prompter = func(context.Context, string, PromptRequest) (string, error) { return "", ErrCancelled }
 	require.ErrorIs(t, r.Run(context.Background(), testOptions("locked", "data")), ErrCancelled)
-	_, ok := r.cache.get("ABC123")
+	_, ok := r.cache.get("\x00ABC123")
 	require.False(t, ok)
+}
+
+// TestRunnerCacheIsPerScope guards against one app reusing a credential
+// another app's user typed for the same key.
+func TestRunnerCacheIsPerScope(t *testing.T) {
+	rec := &recordingPrompter{}
+	r := testRunner(writeFakeGPG(t), rec.prompter())
+	r.CacheTimeout = time.Minute
+	inScope := func(scope string) RunOptions {
+		opts := testOptions("locked", "data")
+		opts.Env = append(opts.Env, credprompt.ScopeEnv+"="+scope)
+		return opts
+	}
+
+	require.NoError(t, r.Run(context.Background(), inScope("a")))
+	require.NoError(t, r.Run(context.Background(), inScope("a")))
+	require.Equal(t, 1, rec.calls, "the same app reuses its cached secret")
+	require.NoError(t, r.Run(context.Background(), inScope("b")))
+	require.Equal(t, []string{"a", "b"}, rec.scopes, "each app's own prompts are asked")
 }
 
 func TestRunnerFallsBackWhenLoopbackUnsupported(t *testing.T) {
@@ -256,9 +278,6 @@ func TestHasCredentialOperation(t *testing.T) {
 func TestShouldInterceptAndWrapperEnv(t *testing.T) {
 	defer DisableIntegration()
 	ConfigureIntegration(IntegrationConfig{
-		Prompter: func(ctx context.Context, req PromptRequest) (string, error) {
-			return defaultPrompts.Prompt(ctx, req)
-		},
 		WrapperPath: "/tmp/x/gpg-wrapper",
 		SocketPath:  "/tmp/x/pinentry.sock",
 	})

@@ -12,8 +12,6 @@ import (
 
 // IntegrationConfig configures the process-wide integrated pinentry.
 type IntegrationConfig struct {
-	// Prompter collects credentials in-process (bound to DefaultPrompts).
-	Prompter Prompter
 	// CacheTimeout enables the optional in-memory credential cache.
 	CacheTimeout time.Duration
 	// GPGPath overrides PATH lookup for the gpg binary, when set.
@@ -38,12 +36,19 @@ func ConfigureIntegration(cfg IntegrationConfig) {
 	defer integrationMu.Unlock()
 	integrationCfg = &cfg
 	integrationRuns = &Runner{
-		Prompter: func(ctx context.Context, req PromptRequest) (string, error) {
-			return defaultPrompts.Prompt(ctx, req)
-		},
+		Prompter:     promptScope,
 		CacheTimeout: cfg.CacheTimeout,
 		GPGPath:      cfg.GPGPath,
 	}
+}
+
+// promptScope asks the prompt service registered for scope.
+func promptScope(ctx context.Context, scope string, req PromptRequest) (string, error) {
+	prompts, ok := scopes.For(scope)
+	if !ok {
+		return "", ErrNoPrompter
+	}
+	return prompts.Prompt(ctx, req)
 }
 
 // DisableIntegration disables the integrated pinentry and drops any

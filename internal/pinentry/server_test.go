@@ -37,8 +37,9 @@ func TestStartIntegrationAndSocketRoundTrip(t *testing.T) {
 	}
 	require.NotEmpty(t, socketPath)
 
-	// Answer prompts from the default service, as the TUI would.
-	prompts := DefaultPrompts()
+	// Answer prompts from the scope's service, as the TUI would.
+	prompts := NewPrompts()
+	defer RegisterScope("server-test", prompts)()
 	sub := prompts.Subscribe(ctx)
 	answered := make(chan string, 1)
 	go func() {
@@ -49,7 +50,7 @@ func TestStartIntegrationAndSocketRoundTrip(t *testing.T) {
 	}()
 
 	// The git wrapper subcommand fetches the credential over the socket.
-	secret, err := AskCredentialOverSocket(ctx, socketPath, PromptRequest{
+	secret, err := AskCredentialOverSocket(ctx, socketPath, "server-test", PromptRequest{
 		Prompt: "GPG is waiting",
 		Kind:   KindPassphrase,
 	})
@@ -62,7 +63,7 @@ func TestStartIntegrationAndSocketRoundTrip(t *testing.T) {
 		ev := <-sub
 		require.True(t, prompts.Cancel(ev.Payload.ID))
 	}()
-	_, err = AskCredentialOverSocket(ctx, socketPath, PromptRequest{
+	_, err = AskCredentialOverSocket(ctx, socketPath, "server-test", PromptRequest{
 		Prompt: "GPG is waiting",
 	})
 	require.ErrorIs(t, err, ErrCancelled)
@@ -73,7 +74,7 @@ func TestStartIntegrationAndSocketRoundTrip(t *testing.T) {
 	var d net.Dialer
 	conn, err := d.DialContext(ctx, "unix", socketPath)
 	require.NoError(t, err)
-	require.NoError(t, json.NewEncoder(conn).Encode(socketRequest{Request: PromptRequest{ID: "gone"}}))
+	require.NoError(t, json.NewEncoder(conn).Encode(socketRequest{Request: PromptRequest{ID: "gone"}, Scope: "server-test"}))
 	require.Equal(t, "gone", (<-sub).Payload.ID)
 	require.NoError(t, conn.Close())
 	require.Equal(t, "gone", (<-notifs).Payload.RequestID)

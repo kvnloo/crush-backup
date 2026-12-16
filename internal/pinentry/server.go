@@ -18,6 +18,8 @@ import (
 // process hosting the socket.
 type socketRequest struct {
 	Request PromptRequest `json:"request"`
+	// Scope is the wrapper's credprompt.ScopeEnv, naming the asking app.
+	Scope string `json:"scope,omitempty"`
 }
 
 // socketResponse is what the host sends back.
@@ -105,9 +107,6 @@ func startIntegration(ctx context.Context, executable string, cacheTimeout time.
 	}
 
 	ConfigureIntegration(IntegrationConfig{
-		Prompter: func(ctx context.Context, req PromptRequest) (string, error) {
-			return defaultPrompts.Prompt(ctx, req)
-		},
 		CacheTimeout: cacheTimeout,
 		WrapperPath:  wrapperPath,
 		SocketPath:   socketPath,
@@ -179,7 +178,7 @@ func handleConnection(ctx context.Context, conn net.Conn) {
 		}
 	}()
 
-	secret, err := defaultPrompts.Prompt(reqCtx, req.Request)
+	secret, err := promptScope(reqCtx, req.Scope, req.Request)
 
 	resp := socketResponse{Secret: secret, Cancelled: errors.Is(err, ErrCancelled)}
 	if err != nil && !errors.Is(err, ErrCancelled) {
@@ -193,14 +192,14 @@ func handleConnection(ctx context.Context, conn net.Conn) {
 // subcommand, which runs as the child of git and cannot talk to the
 // in-process prompt service directly.
 func SocketPrompter(socketPath string) Prompter {
-	return func(ctx context.Context, req PromptRequest) (string, error) {
-		return AskCredentialOverSocket(ctx, socketPath, req)
+	return func(ctx context.Context, scope string, req PromptRequest) (string, error) {
+		return AskCredentialOverSocket(ctx, socketPath, scope, req)
 	}
 }
 
-// AskCredentialOverSocket sends a single prompt request to the host
-// socket and returns the secret.
-func AskCredentialOverSocket(ctx context.Context, socketPath string, req PromptRequest) (string, error) {
+// AskCredentialOverSocket sends a single prompt request, tagged with the
+// GPG command's scope, to the host socket and returns the secret.
+func AskCredentialOverSocket(ctx context.Context, socketPath, scope string, req PromptRequest) (string, error) {
 	var d net.Dialer
 	conn, err := d.DialContext(ctx, "unix", socketPath)
 	if err != nil {
@@ -212,7 +211,7 @@ func AskCredentialOverSocket(ctx context.Context, socketPath string, req PromptR
 		req.ID = uuid.New().String()
 	}
 	enc := json.NewEncoder(conn)
-	if err := enc.Encode(socketRequest{Request: req}); err != nil {
+	if err := enc.Encode(socketRequest{Request: req, Scope: scope}); err != nil {
 		return "", fmt.Errorf("pinentry: write request: %w", err)
 	}
 

@@ -13,6 +13,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/charmbracelet/crush/internal/credprompt"
 )
 
 // maxPassphraseAttempts is the number of times a bad credential is
@@ -61,8 +63,9 @@ type RunOptions struct {
 	Stderr io.Writer
 }
 
-// Prompter supplies a credential for a PromptRequest.
-type Prompter func(ctx context.Context, req PromptRequest) (string, error)
+// Prompter supplies a credential for a PromptRequest from the app that
+// scope names.
+type Prompter func(ctx context.Context, scope string, req PromptRequest) (string, error)
 
 // Runner drives GPG invocations through loopback pinentry. A nil
 // Prompter means credentials cannot be collected in-process, in which
@@ -102,6 +105,7 @@ func (r *Runner) Run(ctx context.Context, opts RunOptions) error {
 		return errors.New("pinentry: empty gpg argv")
 	}
 
+	scope := envValue(opts.Env, credprompt.ScopeEnv)
 	r.initCache()
 
 	bin := r.GPGPath
@@ -151,7 +155,7 @@ func (r *Runner) Run(ctx context.Context, opts RunOptions) error {
 	// surface an error.
 	var lastErr error
 	for attempt := 1; attempt <= maxPassphraseAttempts; attempt++ {
-		secret, perr := r.collectCredential(ctx, st, attempt, lastErr, opts.Args)
+		secret, perr := r.collectCredential(ctx, scope, st, attempt, lastErr, opts.Args)
 		if perr != nil {
 			if errors.Is(perr, ErrNoPrompter) {
 				return aio.plain(ctx, bin, opts)
@@ -161,7 +165,7 @@ func (r *Runner) Run(ctx context.Context, opts RunOptions) error {
 		st = newStatus()
 		err = r.exec(ctx, bin, opts, aio, secret, st)
 		if err == nil {
-			r.storeCredential(st.cacheKey(), secret)
+			r.storeCredential(scopedCacheKey(scope, st), secret)
 			return nil
 		}
 		if st.unsupported() && !st.credentialRequired() {
@@ -172,7 +176,7 @@ func (r *Runner) Run(ctx context.Context, opts RunOptions) error {
 		}
 		// Never replay a rejected secret from the cache: a stale security
 		// key PIN would burn the card's retry counter.
-		r.cache.forget(st.cacheKey())
+		r.cache.forget(scopedCacheKey(scope, st))
 		lastErr = err
 	}
 	return lastErr
@@ -180,9 +184,9 @@ func (r *Runner) Run(ctx context.Context, opts RunOptions) error {
 
 // collectCredential returns a credential for the current attempt,
 // preferring the optional cache on the first attempt.
-func (r *Runner) collectCredential(ctx context.Context, st *status, attempt int, lastErr error, args []string) (string, error) {
+func (r *Runner) collectCredential(ctx context.Context, scope string, st *status, attempt int, lastErr error, args []string) (string, error) {
 	if attempt == 1 {
-		if key := st.cacheKey(); key != "" {
+		if key := scopedCacheKey(scope, st); key != "" {
 			if secret, ok := r.cache.get(key); ok {
 				return secret, nil
 			}
@@ -205,7 +209,29 @@ func (r *Runner) collectCredential(ctx context.Context, st *status, attempt int,
 	if r.Prompter == nil {
 		return "", ErrNoPrompter
 	}
-	return r.Prompter(ctx, req)
+	return r.Prompter(ctx, scope, req)
+}
+
+// scopedCacheKey keys a cached credential by app and key, so one app
+// never gets a credential another app's user typed; "" when the key is
+// unknown.
+func scopedCacheKey(scope string, st *status) string {
+	key := st.cacheKey()
+	if key == "" {
+		return ""
+	}
+	return scope + "\x00" + key
+}
+
+// envValue returns the last value env gives name.
+func envValue(env []string, name string) string {
+	value := ""
+	for _, kv := range env {
+		if v, ok := strings.CutPrefix(kv, name+"="); ok {
+			value = v
+		}
+	}
+	return value
 }
 
 func (r *Runner) storeCredential(key, secret string) {
