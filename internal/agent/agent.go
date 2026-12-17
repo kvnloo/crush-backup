@@ -1055,7 +1055,7 @@ func (a *sessionAgent) Run(ctx context.Context, call SessionAgentCall) (result *
 	// The memory snapshot is session-stable, so sealing it into the
 	// system prompt costs one cache write on the first turn and
 	// nothing afterwards.
-	systemPrompt = withMemorySnapshot(ctx, a.memory.get(), systemPrompt)
+	systemPrompt = withMemorySnapshot(ctx, a.memory.get(), call.SessionID, systemPrompt)
 
 	agentTools = markLastToolForCache(capToolResults(agentTools, spillDir), a.getCacheControlOptions())
 
@@ -1218,7 +1218,7 @@ func (a *sessionAgent) Run(ctx context.Context, call SessionAgentCall) (result *
 			// model reads.
 			var recallAppended bool
 			if len(foldedMessages) == 0 {
-				prepared.Messages, recallAppended = appendRecall(callContext, a.memory.get(), prepared.Messages, call.Prompt)
+				prepared.Messages, recallAppended = appendRecall(callContext, a.memory.get(), call.SessionID, prepared.Messages, call.Prompt)
 			}
 
 			markCacheBreakpoints(prepared.Messages, a.getCacheControlOptions(), recallAppended)
@@ -1374,7 +1374,7 @@ func (a *sessionAgent) Run(ctx context.Context, call SessionAgentCall) (result *
 			// that end in tool calls are mid-thought and would teach
 			// memory a partial answer.
 			if mem := a.memory.get(); mem != nil && finishReason == message.FinishReasonEndTurn {
-				mem.RecordAssistant(currentAssistant.Content().Text)
+				mem.RecordAssistant(call.SessionID, currentAssistant.Content().Text)
 			}
 			sessionLock.Lock()
 			defer sessionLock.Unlock()
@@ -2347,7 +2347,7 @@ func (a *sessionAgent) createUserMessage(ctx context.Context, call SessionAgentC
 	// Hidden prompts are harness scaffolding rather than something
 	// the user said, so they are not worth remembering.
 	if mem := a.memory.get(); mem != nil && !call.HiddenUserMessage {
-		mem.RecordUser(call.Prompt)
+		mem.RecordUser(call.SessionID, call.Prompt)
 	}
 	return msg, nil
 }
