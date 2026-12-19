@@ -170,13 +170,15 @@ func (c *coordinator) agenticFetchTool(_ context.Context, client *http.Client, a
 
 			agent := c.fetchSubAgent(systemPrompt, fetchTools)
 
-			return c.runSubAgentMaybeBackground(ctx, tools.AgenticFetchToolName, accessRead, subAgentParams{
+			return c.runSubAgentMaybeBackground(ctx, tools.AgenticFetchToolName, subAgentParams{
 				Agent:          agent,
 				SessionID:      validationResult.SessionID,
 				AgentMessageID: validationResult.AgentMessageID,
 				ToolCallID:     call.ID,
 				Prompt:         fullPrompt,
 				SessionTitle:   "Fetch Analysis",
+				Access:         accessRead,
+				Tool:           tools.AgenticFetchToolName,
 			})
 		},
 	), nil
