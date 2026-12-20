@@ -1,6 +1,7 @@
 package tools
 
 import (
+	"path/filepath"
 	"runtime"
 	"slices"
 	"strings"
@@ -261,6 +262,33 @@ func safeCommandsIn(command string, extra []safeCommand) (programs []string, ok 
 		return nil, false
 	}
 	return w.programs, true
+}
+
+// runsGit reports whether a command runs git anywhere on the line, looking
+// through wrappers such as nice or timeout. It cannot see inside a wrapper
+// that hides its command, such as sh -c, so a command may still run git
+// without this saying so.
+func runsGit(command string) bool {
+	file, err := syntax.NewParser().Parse(strings.NewReader(command), "")
+	if err != nil {
+		return false
+	}
+	found := false
+	syntax.Walk(file, func(node syntax.Node) bool {
+		call, ok := node.(*syntax.CallExpr)
+		if found || !ok {
+			return !found
+		}
+		argv, ok := literalArgs(call.Args)
+		if !ok {
+			return true
+		}
+		if inner, _, _ := shell.ResolveArgv(argv); len(inner) > 0 && filepath.Base(inner[0]) == "git" {
+			found = true
+		}
+		return !found
+	})
+	return found
 }
 
 // bashGrantKey returns what "allow for session" covers for a command. A
