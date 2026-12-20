@@ -1,9 +1,7 @@
 package agent
 
 import (
-	"bytes"
 	"context"
-	"io"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -13,9 +11,7 @@ import (
 
 	"charm.land/catwalk/v3/pkg/catwalk"
 	"charm.land/fantasy/v2"
-	fantasyhyper "charm.land/fantasy/v2/adapters/hyper"
 	fantasyagent "charm.land/fantasy/v2/agent"
-	"charm.land/x/vcr"
 	"github.com/charmbracelet/crush/internal/agent/notify"
 	"github.com/charmbracelet/crush/internal/agent/prompt"
 	"github.com/charmbracelet/crush/internal/agent/tools"
@@ -33,8 +29,6 @@ import (
 	"github.com/charmbracelet/crush/internal/pubsub"
 	"github.com/charmbracelet/crush/internal/session"
 	"github.com/stretchr/testify/require"
-	"gopkg.in/dnaeon/go-vcr.v4/pkg/cassette"
-	"gopkg.in/dnaeon/go-vcr.v4/pkg/recorder"
 
 	_ "github.com/joho/godotenv/autoload"
 )
@@ -53,65 +47,8 @@ type fakeEnv struct {
 	lspClients *csync.Map[string, *lsp.Client]
 }
 
-type builderFunc func(t *testing.T, r *vcr.Recorder) (fantasy.Model, error)
-
 type modelPair struct {
-	name       string
-	largeModel builderFunc
-	smallModel builderFunc
-}
-
-// newCassetteRecorder replays the recorded cassettes. The cassettes were
-// recorded against fantasy v1, whose request JSON differs from v2's (system
-// prompt placement, tool schema shape, JSON escaping), so an exact body match
-// would fail every replay until they are re-recorded. Requests are matched by
-// method, URL, and whether the body offers tools, which is what separates a
-// turn from a title call: both go to the same endpoint. The recorded
-// responses are ordinary OpenAI chat-completion payloads, which v2 decodes
-// the same way.
-func newCassetteRecorder(t *testing.T) *recorder.Recorder {
-	t.Helper()
-	r, err := recorder.New(
-		filepath.Join("testdata", t.Name()),
-		recorder.WithMode(recorder.ModeReplayOnly),
-		recorder.WithMatcher(func(r *http.Request, i cassette.Request) bool {
-			if r.Method != i.Method || r.URL.String() != i.URL {
-				return false
-			}
-			if r.Body == nil {
-				return !bodyOffersTools([]byte(i.Body))
-			}
-			body, err := io.ReadAll(r.Body)
-			if err != nil {
-				return false
-			}
-			r.Body = io.NopCloser(bytes.NewReader(body))
-			return bodyOffersTools(body) == bodyOffersTools([]byte(i.Body))
-		}),
-		recorder.WithSkipRequestLatency(true),
-	)
-	if err != nil {
-		t.Fatalf("vcr: failed to create recorder: %v", err)
-	}
-	t.Cleanup(func() {
-		if err := r.Stop(); err != nil {
-			t.Errorf("vcr: failed to stop recorder: %v", err)
-		}
-	})
-	return r
-}
-
-func hyperBuilder(model string) builderFunc {
-	return func(t *testing.T, r *vcr.Recorder) (fantasy.Model, error) {
-		client := fantasyhyper.New(os.Getenv("CRUSH_HYPER_API_KEY"))
-		client.Transport.HTTP = &http.Client{Transport: r}
-		return client, nil
-	}
-}
-
-// bodyOffersTools reports whether a chat-completion request sends tools.
-func bodyOffersTools(body []byte) bool {
-	return bytes.Contains(body, []byte(`"tools":[`))
+	name string
 }
 
 // heldWorkingDirs records the test dirs this process has locked, since a test may call testEnv more than once.
@@ -133,7 +70,7 @@ func lockWorkingDir(t *testing.T, dir string) {
 }
 
 func testEnv(t *testing.T) fakeEnv {
-	// The path is fixed because recorded cassettes embed it, so lock it against another test process using the same one.
+	// The path is fixed so tests log stable absolute paths, and locked against another test process using the same one.
 	workingDir := filepath.Join("/tmp/crush-test/", t.Name())
 	lockWorkingDir(t, workingDir)
 	os.RemoveAll(workingDir)
@@ -220,7 +157,7 @@ func testSessionAgentWithNotifier(
 	return agent
 }
 
-func coderAgent(r *vcr.Recorder, env fakeEnv, large, small fantasy.Model, providerName, modelName string) (SessionAgent, error) {
+func coderAgent(env fakeEnv, large, small fantasy.Model, providerName, modelName string, client *http.Client) (SessionAgent, error) {
 	fixedTime := func() time.Time {
 		t, _ := time.Parse("1/2/2006", "1/1/2025")
 		return t
@@ -238,21 +175,21 @@ func coderAgent(r *vcr.Recorder, env fakeEnv, large, small fantasy.Model, provid
 		return nil, err
 	}
 
-	// NOTE(@andreynering): Set a fixed config to ensure cassettes match
-	// independently of user config on `$HOME/.config/crush/crush.json`.
+	// NOTE(@andreynering): Set a fixed config so the system prompt does not
+	// depend on the user config at `$HOME/.config/crush/crush.json`.
 	cfg.Config().Options.Attribution = &config.Attribution{
 		TrailerStyle:  "co-authored-by",
 		GeneratedWith: true,
 	}
 
-	// Clear some fields to avoid issues with VCR cassette matching.
+	// Clear fields that would make the system prompt depend on the host.
 	cfg.Config().Options.SkillsPaths = nil
 	cfg.Config().Options.DisabledSkills = []string{"crush-config"}
 	cfg.Config().Options.ContextPaths = nil
 	cfg.Config().Options.GlobalContextPaths = nil
 	cfg.Config().LSP = nil
 	// The working directory is not a git repository, so Load caps the ls
-	// walk. The cassettes were recorded without that cap.
+	// walk; keep the tool config fixed so the prompt stays deterministic.
 	cfg.Config().Tools.Ls = config.ToolLs{}
 
 	systemPrompt, err := prompt.Build(context.TODO(), providerName, modelName, cfg)
@@ -268,11 +205,11 @@ func coderAgent(r *vcr.Recorder, env fakeEnv, large, small fantasy.Model, provid
 	allTools := []fantasyagent.Tool{
 		tools.NewBashTool(env.permissions, env.workingDir, cfg.Config().Options.DataDirectory, cfg.Config().Options.Attribution, modelName, cfg.Config().Options.GetMaxBackgroundJobs(), cfg.Config().Options.GetCoreutils(), cfg.Config().Permissions, tools.BackgroundJobs{}, nil, os.Environ, false),
 		tools.NewEditTool(nil, env.permissions, env.history, *env.filetracker, env.workingDir),
-		tools.NewFetchTool(env.permissions, env.workingDir, r.GetDefaultClient()),
+		tools.NewFetchTool(env.permissions, env.workingDir, client),
 		tools.NewGlobTool(env.permissions, env.workingDir, cfg.Config().Tools.Glob),
 		tools.NewGrepTool(env.permissions, env.workingDir, cfg.Config().Tools.Grep),
 		tools.NewLsTool(env.permissions, env.workingDir, cfg.Config().Tools.Ls),
-		tools.NewSourcegraphTool(r.GetDefaultClient()),
+		tools.NewSourcegraphTool(client),
 		tools.NewViewTool(nil, env.permissions, *env.filetracker, nil, env.workingDir, 0),
 		tools.NewWriteTool(nil, env.permissions, env.history, *env.filetracker, env.workingDir),
 	}

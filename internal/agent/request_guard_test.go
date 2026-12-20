@@ -13,7 +13,6 @@ import (
 
 	"charm.land/fantasy/v2"
 	fantasyagent "charm.land/fantasy/v2/agent"
-	"charm.land/x/vcr"
 	"github.com/charmbracelet/crush/internal/message"
 	"github.com/stretchr/testify/require"
 )
@@ -298,7 +297,7 @@ func TestRequestTimeoutRunFinishMessage(t *testing.T) {
 func testRequestTimeoutRunFinishMessage(t *testing.T) {
 	env := testEnv(t)
 	model := &timeoutOnlyModel{}
-	agent, err := coderAgent(vcr.NewRecorder(t), env, model, fastModel{}, "fake", "fake-model")
+	agent, err := coderAgent(env, model, fastModel{}, "fake", "fake-model", nil)
 	require.NoError(t, err)
 
 	session, err := env.sessions.Create(t.Context(), "timeout session")

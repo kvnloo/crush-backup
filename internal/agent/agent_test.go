@@ -4,7 +4,11 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"io"
 	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -14,7 +18,7 @@ import (
 
 	"charm.land/fantasy/v2"
 	fantasyagent "charm.land/fantasy/v2/agent"
-	"charm.land/x/vcr"
+	"charm.land/fantasy/v2/fantasytest"
 	"github.com/charmbracelet/crush/internal/agent/tools"
 	"github.com/charmbracelet/crush/internal/message"
 	"github.com/charmbracelet/crush/internal/session"
@@ -30,30 +34,44 @@ func TestMain(m *testing.M) {
 }
 
 var modelPairs = []modelPair{
-	{"prism-flash", hyperBuilder("prism-flash"), hyperBuilder("prism-flash")},
+	{name: "prism-flash"},
 }
 
-func getModels(t *testing.T, r *vcr.Recorder, pair modelPair) (fantasy.Model, fantasy.Model) {
-	large, err := pair.largeModel(t, r)
-	require.NoError(t, err)
-	small, err := pair.smallModel(t, r)
-	require.NoError(t, err)
-	return large, small
+// toolCallPart scripts a tool call. The Fake fills in a unique call ID.
+func toolCallPart(name, input string) fantasy.Part {
+	return fantasy.ToolCallPart(fantasy.ToolCall{Name: name, Input: []byte(input)})
 }
 
-func setupAgent(t *testing.T, pair modelPair) (SessionAgent, fakeEnv) {
-	r := newCassetteRecorder(t)
-	large, _ := getModels(t, r, pair)
-	// Titles run on the small model in the background. A recorded model
-	// there would race the turn for the cassette's interactions, so the
-	// title model is an in-process fake.
+// toolCallTurn scripts one model turn that calls a single tool.
+func toolCallTurn(name, input string) fantasytest.Turn {
+	return fantasytest.Turn{Parts: []fantasy.Part{toolCallPart(name, input)}}
+}
+
+// textTurn scripts one model turn that answers with text.
+func textTurn(text string) fantasytest.Turn {
+	return fantasytest.Turn{Parts: []fantasy.Part{fantasy.TextPart(text)}}
+}
+
+func setupAgent(t *testing.T, pair modelPair, turns []fantasytest.Turn, client *http.Client) (SessionAgent, fakeEnv) {
+	t.Helper()
+	large := &fantasytest.Fake{Turns: turns}
+	// Titles run on the small model in the background. A scripted model
+	// there would race the turn for the Fake's turns, so the title model
+	// is a separate in-process fake.
 	small := fastModel{}
 	env := testEnv(t)
 
 	createSimpleGoProject(t, env.workingDir)
-	agent, err := coderAgent(r, env, large, small, "hyper", pair.name)
+	agent, err := coderAgent(env, large, small, "hyper", pair.name, client)
 	require.NoError(t, err)
 	return agent, env
+}
+
+// roundTripFunc adapts a function to an http.RoundTripper.
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) {
+	return f(req)
 }
 
 func TestCoderAgent(t *testing.T) {
@@ -64,7 +82,9 @@ func TestCoderAgent(t *testing.T) {
 	for _, pair := range modelPairs {
 		t.Run(pair.name, func(t *testing.T) {
 			t.Run("simple test", func(t *testing.T) {
-				agent, env := setupAgent(t, pair)
+				agent, env := setupAgent(t, pair, []fantasytest.Turn{
+					textTurn("Hello! How can I help?"),
+				}, nil)
 
 				session, err := env.sessions.Create(t.Context(), "New Session")
 				require.NoError(t, err)
@@ -83,7 +103,11 @@ func TestCoderAgent(t *testing.T) {
 				assert.Equal(t, len(msgs), 2)
 			})
 			t.Run("read a file", func(t *testing.T) {
-				agent, env := setupAgent(t, pair)
+				agent, env := setupAgent(t, pair, []fantasytest.Turn{
+					toolCallTurn(tools.GlobToolName, `{"pattern":"**/go.mod"}`),
+					toolCallTurn(tools.ViewToolName, `{"file_path":"go.mod"}`),
+					textTurn("go.mod declares module example.com/testproject."),
+				}, nil)
 
 				session, err := env.sessions.Create(t.Context(), "New Session")
 				require.NoError(t, err)
@@ -123,7 +147,11 @@ func TestCoderAgent(t *testing.T) {
 				require.True(t, foundFile)
 			})
 			t.Run("update a file", func(t *testing.T) {
-				agent, env := setupAgent(t, pair)
+				agent, env := setupAgent(t, pair, []fantasytest.Turn{
+					toolCallTurn(tools.ViewToolName, `{"file_path":"main.go"}`),
+					toolCallTurn(tools.EditToolName, `{"file_path":"main.go","old_string":"\tfmt.Println(\"Hello, World!\")","new_string":"\tfmt.Println(\"hello from crush\")"}`),
+					textTurn("Updated main.go to print hello from crush."),
+				}, nil)
 
 				session, err := env.sessions.Create(t.Context(), "New Session")
 				require.NoError(t, err)
@@ -174,8 +202,59 @@ func TestCoderAgent(t *testing.T) {
 				require.NoError(t, err)
 				require.Contains(t, strings.ToLower(string(content)), "hello from crush")
 			})
+			t.Run("multiedit tool", func(t *testing.T) {
+				agent, env := setupAgent(t, pair, []fantasytest.Turn{
+					toolCallTurn(tools.ViewToolName, `{"file_path":"main.go"}`),
+					toolCallTurn(tools.EditToolName, `{"file_path":"main.go","edits":[{"old_string":"\tfmt.Println(\"Hello, World!\")","new_string":"\tfmt.Println(\"Hello, Crush!\")"},{"old_string":"\tfmt.Println(\"Hello, Crush!\")","new_string":"\t// Greeting\n\tfmt.Println(\"Hello, Crush!\")"}]}`),
+					textTurn("Applied both edits to main.go."),
+				}, nil)
+
+				session, err := env.sessions.Create(t.Context(), "New Session")
+				require.NoError(t, err)
+
+				res, err := agent.Run(t.Context(), SessionAgentCall{
+					Prompt:          "use multiedit to change the greeting to Hello, Crush! and add a comment above it",
+					SessionID:       session.ID,
+					MaxOutputTokens: 10000,
+				})
+				require.NoError(t, err)
+				assert.NotNil(t, res)
+
+				msgs, err := env.messages.List(t.Context(), session.ID)
+				require.NoError(t, err)
+
+				foundEdit := false
+				var editTCID string
+				for _, msg := range msgs {
+					if msg.Role == message.Assistant {
+						for _, tc := range msg.ToolCalls() {
+							if tc.Name == tools.EditToolName {
+								editTCID = tc.ID
+							}
+						}
+					}
+					if msg.Role == message.Tool {
+						for _, tr := range msg.ToolResults() {
+							if tr.ToolCallID == editTCID {
+								foundEdit = true
+								require.False(t, tr.IsError, "Expected multiedit to succeed: %s", tr.Content)
+							}
+						}
+					}
+				}
+				require.True(t, foundEdit, "Expected to find an edit operation")
+
+				mainGoPath := filepath.Join(env.workingDir, "main.go")
+				content, err := os.ReadFile(mainGoPath)
+				require.NoError(t, err)
+				require.Contains(t, string(content), "// Greeting")
+				require.Contains(t, string(content), `fmt.Println("Hello, Crush!")`)
+			})
 			t.Run("bash tool", func(t *testing.T) {
-				agent, env := setupAgent(t, pair)
+				agent, env := setupAgent(t, pair, []fantasytest.Turn{
+					toolCallTurn(tools.BashToolName, `{"command":"printf 'hello bash' > test.txt","description":"Create test.txt with hello bash"}`),
+					textTurn("Created test.txt with hello bash."),
+				}, nil)
 
 				session, err := env.sessions.Create(t.Context(), "New Session")
 				require.NoError(t, err)
@@ -219,13 +298,22 @@ func TestCoderAgent(t *testing.T) {
 				require.Contains(t, string(content), "hello bash")
 			})
 			t.Run("fetch tool", func(t *testing.T) {
-				agent, env := setupAgent(t, pair)
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					w.Header().Set("Content-Type", "text/html; charset=utf-8")
+					_, _ = io.WriteString(w, `<html><body><h1>Example</h1><p>Hello John Doe</p></body></html>`)
+				}))
+				defer srv.Close()
+
+				agent, env := setupAgent(t, pair, []fantasytest.Turn{
+					toolCallTurn(tools.FetchToolName, fmt.Sprintf(`{"url":%q,"format":"text"}`, srv.URL)),
+					textTurn("Yes, the page contains John Doe."),
+				}, nil)
 
 				session, err := env.sessions.Create(t.Context(), "New Session")
 				require.NoError(t, err)
 
 				res, err := agent.Run(t.Context(), SessionAgentCall{
-					Prompt:          "fetch the content from https://example-files.online-convert.com/website/html/example.html and tell me if it contains the word 'John Doe'",
+					Prompt:          fmt.Sprintf("fetch the content from %s and tell me if it contains the word 'John Doe'", srv.URL),
 					SessionID:       session.ID,
 					MaxOutputTokens: 10000,
 				})
@@ -250,6 +338,8 @@ func TestCoderAgent(t *testing.T) {
 						for _, tr := range msg.ToolResults() {
 							if tr.ToolCallID == fetchTCID {
 								foundFetch = true
+								require.False(t, tr.IsError, "Expected fetch to succeed: %s", tr.Content)
+								require.Contains(t, tr.Content, "John Doe")
 							}
 						}
 					}
@@ -258,7 +348,10 @@ func TestCoderAgent(t *testing.T) {
 				require.True(t, foundFetch, "Expected to find a fetch operation")
 			})
 			t.Run("glob tool", func(t *testing.T) {
-				agent, env := setupAgent(t, pair)
+				agent, env := setupAgent(t, pair, []fantasytest.Turn{
+					toolCallTurn(tools.GlobToolName, `{"pattern":"**/*.go"}`),
+					textTurn("main.go is the only Go file."),
+				}, nil)
 
 				session, err := env.sessions.Create(t.Context(), "New Session")
 				require.NoError(t, err)
@@ -298,7 +391,10 @@ func TestCoderAgent(t *testing.T) {
 				require.True(t, foundGlob, "Expected to find a glob operation")
 			})
 			t.Run("grep tool", func(t *testing.T) {
-				agent, env := setupAgent(t, pair)
+				agent, env := setupAgent(t, pair, []fantasytest.Turn{
+					toolCallTurn(tools.GrepToolName, `{"pattern":"package","include":"*.go","literal_text":true}`),
+					textTurn("main.go declares package main."),
+				}, nil)
 
 				session, err := env.sessions.Create(t.Context(), "New Session")
 				require.NoError(t, err)
@@ -338,7 +434,10 @@ func TestCoderAgent(t *testing.T) {
 				require.True(t, foundGrep, "Expected to find a grep operation")
 			})
 			t.Run("ls tool", func(t *testing.T) {
-				agent, env := setupAgent(t, pair)
+				agent, env := setupAgent(t, pair, []fantasytest.Turn{
+					toolCallTurn(tools.LSToolName, `{}`),
+					textTurn("The directory contains go.mod and main.go."),
+				}, nil)
 
 				session, err := env.sessions.Create(t.Context(), "New Session")
 				require.NoError(t, err)
@@ -379,7 +478,27 @@ func TestCoderAgent(t *testing.T) {
 				require.True(t, foundLS, "Expected to find an ls operation")
 			})
 			t.Run("sourcegraph tool", func(t *testing.T) {
-				agent, env := setupAgent(t, pair)
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					w.Header().Set("Content-Type", "application/json")
+					_, _ = io.WriteString(w, `{"data":{"search":{"results":{"matchCount":1,"resultCount":1,"limitHit":false,"results":[{"__typename":"FileMatch","repository":{"name":"github.com/example/demo"},"file":{"path":"main.go","url":"https://sourcegraph.com/github.com/example/demo/-/blob/main.go","content":"package main\n\nfunc main() {}\n"},"lineMatches":[{"preview":"func main() {}","lineNumber":3,"offsetAndLengths":[[0,9]]}]}]}}}}`)
+				}))
+				defer srv.Close()
+				srvURL, err := url.Parse(srv.URL)
+				require.NoError(t, err)
+				// The sourcegraph tool targets sourcegraph.com; point its
+				// client at the local test server instead of the network.
+				client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+					clone := r.Clone(r.Context())
+					clone.URL.Scheme = srvURL.Scheme
+					clone.URL.Host = srvURL.Host
+					clone.Host = srvURL.Host
+					return http.DefaultTransport.RoundTrip(clone)
+				})}
+
+				agent, env := setupAgent(t, pair, []fantasytest.Turn{
+					toolCallTurn(tools.SourcegraphToolName, `{"query":"lang:go ^func main","count":10}`),
+					textTurn("Found func main in Go repositories."),
+				}, client)
 
 				session, err := env.sessions.Create(t.Context(), "New Session")
 				require.NoError(t, err)
@@ -410,6 +529,8 @@ func TestCoderAgent(t *testing.T) {
 						for _, tr := range msg.ToolResults() {
 							if tr.ToolCallID == sourcegraphTCID {
 								foundSourcegraph = true
+								require.False(t, tr.IsError, "Expected sourcegraph to succeed: %s", tr.Content)
+								require.Contains(t, tr.Content, "func main")
 							}
 						}
 					}
@@ -418,7 +539,10 @@ func TestCoderAgent(t *testing.T) {
 				require.True(t, foundSourcegraph, "Expected to find a sourcegraph operation")
 			})
 			t.Run("write tool", func(t *testing.T) {
-				agent, env := setupAgent(t, pair)
+				agent, env := setupAgent(t, pair, []fantasytest.Turn{
+					toolCallTurn(tools.WriteToolName, `{"file_path":"config.json","content":"{\"name\": \"test\", \"version\": \"1.0.0\"}"}`),
+					textTurn("Created config.json."),
+				}, nil)
 
 				session, err := env.sessions.Create(t.Context(), "New Session")
 				require.NoError(t, err)
@@ -463,7 +587,13 @@ func TestCoderAgent(t *testing.T) {
 				require.Contains(t, string(content), "1.0.0", "Expected config.json to contain '1.0.0'")
 			})
 			t.Run("parallel tool calls", func(t *testing.T) {
-				agent, env := setupAgent(t, pair)
+				agent, env := setupAgent(t, pair, []fantasytest.Turn{
+					{Parts: []fantasy.Part{
+						toolCallPart(tools.GlobToolName, `{"pattern":"**/*.go"}`),
+						toolCallPart(tools.LSToolName, `{}`),
+					}},
+					textTurn("Here are the Go files and the directory listing."),
+				}, nil)
 
 				session, err := env.sessions.Create(t.Context(), "New Session")
 				require.NoError(t, err)
