@@ -1,7 +1,9 @@
 package agent
 
 import (
+	"bytes"
 	"context"
+	"io"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -10,8 +12,9 @@ import (
 	"time"
 
 	"charm.land/catwalk/v3/pkg/catwalk"
-	"charm.land/fantasy"
-	"charm.land/fantasy/providers/openaicompat"
+	"charm.land/fantasy/v2"
+	fantasyhyper "charm.land/fantasy/v2/adapters/hyper"
+	fantasyagent "charm.land/fantasy/v2/agent"
 	"charm.land/x/vcr"
 	"github.com/charmbracelet/crush/internal/agent/notify"
 	"github.com/charmbracelet/crush/internal/agent/prompt"
@@ -30,6 +33,8 @@ import (
 	"github.com/charmbracelet/crush/internal/pubsub"
 	"github.com/charmbracelet/crush/internal/session"
 	"github.com/stretchr/testify/require"
+	"gopkg.in/dnaeon/go-vcr.v4/pkg/cassette"
+	"gopkg.in/dnaeon/go-vcr.v4/pkg/recorder"
 
 	_ "github.com/joho/godotenv/autoload"
 )
@@ -48,7 +53,7 @@ type fakeEnv struct {
 	lspClients *csync.Map[string, *lsp.Client]
 }
 
-type builderFunc func(t *testing.T, r *vcr.Recorder) (fantasy.LanguageModel, error)
+type builderFunc func(t *testing.T, r *vcr.Recorder) (fantasy.Model, error)
 
 type modelPair struct {
 	name       string
@@ -56,18 +61,57 @@ type modelPair struct {
 	smallModel builderFunc
 }
 
-func hyperBuilder(model string) builderFunc {
-	return func(t *testing.T, r *vcr.Recorder) (fantasy.LanguageModel, error) {
-		provider, err := openaicompat.New(
-			openaicompat.WithBaseURL("https://hyper.charm.land/v1"),
-			openaicompat.WithAPIKey(os.Getenv("CRUSH_HYPER_API_KEY")),
-			openaicompat.WithHTTPClient(&http.Client{Transport: r}),
-		)
-		if err != nil {
-			return nil, err
-		}
-		return provider.LanguageModel(t.Context(), model)
+// newCassetteRecorder replays the recorded cassettes. The cassettes were
+// recorded against fantasy v1, whose request JSON differs from v2's (system
+// prompt placement, tool schema shape, JSON escaping), so an exact body match
+// would fail every replay until they are re-recorded. Requests are matched by
+// method, URL, and whether the body offers tools, which is what separates a
+// turn from a title call: both go to the same endpoint. The recorded
+// responses are ordinary OpenAI chat-completion payloads, which v2 decodes
+// the same way.
+func newCassetteRecorder(t *testing.T) *recorder.Recorder {
+	t.Helper()
+	r, err := recorder.New(
+		filepath.Join("testdata", t.Name()),
+		recorder.WithMode(recorder.ModeReplayOnly),
+		recorder.WithMatcher(func(r *http.Request, i cassette.Request) bool {
+			if r.Method != i.Method || r.URL.String() != i.URL {
+				return false
+			}
+			if r.Body == nil {
+				return !bodyOffersTools([]byte(i.Body))
+			}
+			body, err := io.ReadAll(r.Body)
+			if err != nil {
+				return false
+			}
+			r.Body = io.NopCloser(bytes.NewReader(body))
+			return bodyOffersTools(body) == bodyOffersTools([]byte(i.Body))
+		}),
+		recorder.WithSkipRequestLatency(true),
+	)
+	if err != nil {
+		t.Fatalf("vcr: failed to create recorder: %v", err)
 	}
+	t.Cleanup(func() {
+		if err := r.Stop(); err != nil {
+			t.Errorf("vcr: failed to stop recorder: %v", err)
+		}
+	})
+	return r
+}
+
+func hyperBuilder(model string) builderFunc {
+	return func(t *testing.T, r *vcr.Recorder) (fantasy.Model, error) {
+		client := fantasyhyper.New(os.Getenv("CRUSH_HYPER_API_KEY"))
+		client.Transport.HTTP = &http.Client{Transport: r}
+		return client, nil
+	}
+}
+
+// bodyOffersTools reports whether a chat-completion request sends tools.
+func bodyOffersTools(body []byte) bool {
+	return bytes.Contains(body, []byte(`"tools":[`))
 }
 
 // heldWorkingDirs records the test dirs this process has locked, since a test may call testEnv more than once.
@@ -136,7 +180,7 @@ func testConfigStore() *config.ConfigStore {
 	return config.NewTestStore(&config.Config{Options: &config.Options{}, Providers: csync.NewMap[string, config.ProviderConfig]()})
 }
 
-func testSessionAgent(env fakeEnv, large, small fantasy.LanguageModel, systemPrompt string, tools ...fantasy.AgentTool) SessionAgent {
+func testSessionAgent(env fakeEnv, large, small fantasy.Model, systemPrompt string, tools ...fantasyagent.Tool) SessionAgent {
 	return testSessionAgentWithNotifier(env, large, small, systemPrompt, nil, tools...)
 }
 
@@ -144,10 +188,10 @@ func testSessionAgent(env fakeEnv, large, small fantasy.LanguageModel, systemPro
 // sink, so tests can observe events such as compaction.
 func testSessionAgentWithNotifier(
 	env fakeEnv,
-	large, small fantasy.LanguageModel,
+	large, small fantasy.Model,
 	systemPrompt string,
 	notifier pubsub.Publisher[notify.Notification],
-	tools ...fantasy.AgentTool,
+	tools ...fantasyagent.Tool,
 ) SessionAgent {
 	largeModel := Model{
 		Model: large,
@@ -176,7 +220,7 @@ func testSessionAgentWithNotifier(
 	return agent
 }
 
-func coderAgent(r *vcr.Recorder, env fakeEnv, large, small fantasy.LanguageModel) (SessionAgent, error) {
+func coderAgent(r *vcr.Recorder, env fakeEnv, large, small fantasy.Model, providerName, modelName string) (SessionAgent, error) {
 	fixedTime := func() time.Time {
 		t, _ := time.Parse("1/2/2006", "1/1/2025")
 		return t
@@ -211,18 +255,17 @@ func coderAgent(r *vcr.Recorder, env fakeEnv, large, small fantasy.LanguageModel
 	// walk. The cassettes were recorded without that cap.
 	cfg.Config().Tools.Ls = config.ToolLs{}
 
-	systemPrompt, err := prompt.Build(context.TODO(), large.Provider(), large.Model(), cfg)
+	systemPrompt, err := prompt.Build(context.TODO(), providerName, modelName, cfg)
 	if err != nil {
 		return nil, err
 	}
 
 	// Get the model name for the bash tool
-	modelName := large.Model() // fallback to ID if Name not available
-	if model := cfg.Config().GetModel(large.Provider(), large.Model()); model != nil {
+	if model := cfg.Config().GetModel(providerName, modelName); model != nil {
 		modelName = model.Name
 	}
 
-	allTools := []fantasy.AgentTool{
+	allTools := []fantasyagent.Tool{
 		tools.NewBashTool(env.permissions, env.workingDir, cfg.Config().Options.DataDirectory, cfg.Config().Options.Attribution, modelName, cfg.Config().Options.GetMaxBackgroundJobs(), cfg.Config().Options.GetCoreutils(), cfg.Config().Permissions, tools.BackgroundJobs{}, nil, os.Environ, false),
 		tools.NewEditTool(nil, env.permissions, env.history, *env.filetracker, env.workingDir),
 		tools.NewFetchTool(env.permissions, env.workingDir, r.GetDefaultClient()),

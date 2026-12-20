@@ -3,12 +3,13 @@ package agent
 import (
 	"context"
 	"errors"
+	"iter"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
-	"charm.land/fantasy"
+	"charm.land/fantasy/v2"
 	"github.com/charmbracelet/crush/internal/config"
 	"github.com/charmbracelet/crush/internal/hooks"
 	"github.com/stretchr/testify/require"
@@ -21,8 +22,10 @@ type errorStreamModel struct {
 	err error
 }
 
-func (m *errorStreamModel) Stream(context.Context, fantasy.Call) (fantasy.StreamResponse, error) {
-	return nil, m.err
+func (m *errorStreamModel) Stream(context.Context, *fantasy.Request) iter.Seq2[fantasy.Event, error] {
+	return func(yield func(fantasy.Event, error) bool) {
+		yield(fantasy.Event{}, m.err)
+	}
 }
 
 // recordingHooks installs hooks for the given events on the agent that
@@ -124,7 +127,7 @@ func TestCompactHooks_PreCompactBlocks(t *testing.T) {
 	_, err = sa.Run(t.Context(), SessionAgentCall{SessionID: sess.ID, Prompt: "hi"})
 	require.NoError(t, err)
 
-	err = sa.Summarize(t.Context(), sess.ID, sa.Model(), "", nil, nil)
+	err = sa.Summarize(t.Context(), sess.ID, sa.Model(), "", ProviderOptions{}, nil)
 	require.ErrorIs(t, err, ErrCompactionBlocked)
 	require.Contains(t, err.Error(), "not now")
 	require.NoFileExists(t, filepath.Join(dir, "post"))
@@ -141,6 +144,6 @@ func TestCompactHooks_PostCompactFires(t *testing.T) {
 	_, err = sa.Run(t.Context(), SessionAgentCall{SessionID: sess.ID, Prompt: "hi"})
 	require.NoError(t, err)
 
-	require.NoError(t, sa.Summarize(t.Context(), sess.ID, sa.Model(), "", nil, nil))
+	require.NoError(t, sa.Summarize(t.Context(), sess.ID, sa.Model(), "", ProviderOptions{}, nil))
 	require.Equal(t, []string{"PreCompact manual", "PostCompact manual"}, read())
 }

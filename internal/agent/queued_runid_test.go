@@ -2,13 +2,13 @@ package agent
 
 import (
 	"context"
-	"errors"
+	"iter"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"charm.land/catwalk/v3/pkg/catwalk"
-	"charm.land/fantasy"
+	"charm.land/fantasy/v2"
 	"github.com/charmbracelet/crush/internal/agent/notify"
 	"github.com/charmbracelet/crush/internal/agent/tools/mcp"
 	"github.com/charmbracelet/crush/internal/message"
@@ -32,14 +32,7 @@ type gatedStreamModel struct {
 func (m *gatedStreamModel) Provider() string { return "fake" }
 func (m *gatedStreamModel) Model() string    { return "fake-model" }
 
-func (m *gatedStreamModel) Generate(ctx context.Context, call fantasy.Call) (*fantasy.Response, error) {
-	return &fantasy.Response{
-		Content:      fantasy.ResponseContent{fantasy.TextContent{Text: m.text}},
-		FinishReason: fantasy.FinishReasonStop,
-	}, nil
-}
-
-func (m *gatedStreamModel) Stream(ctx context.Context, call fantasy.Call) (fantasy.StreamResponse, error) {
+func (m *gatedStreamModel) Stream(ctx context.Context, req *fantasy.Request) iter.Seq2[fantasy.Event, error] {
 	if m.calls.Add(1) == 1 {
 		close(m.entered)
 		select {
@@ -47,27 +40,10 @@ func (m *gatedStreamModel) Stream(ctx context.Context, call fantasy.Call) (fanta
 		case <-ctx.Done():
 		}
 	}
-	text := m.text
-	return func(yield func(fantasy.StreamPart) bool) {
-		if !yield(fantasy.StreamPart{Type: fantasy.StreamPartTypeTextStart, ID: "1"}) {
-			return
-		}
-		if !yield(fantasy.StreamPart{Type: fantasy.StreamPartTypeTextDelta, ID: "1", Delta: text}) {
-			return
-		}
-		if !yield(fantasy.StreamPart{Type: fantasy.StreamPartTypeTextEnd, ID: "1"}) {
-			return
-		}
-		yield(fantasy.StreamPart{Type: fantasy.StreamPartTypeFinish, FinishReason: fantasy.FinishReasonStop})
-	}, nil
-}
-
-func (m *gatedStreamModel) GenerateObject(ctx context.Context, call fantasy.ObjectCall) (*fantasy.ObjectResponse, error) {
-	return nil, errors.New("not implemented")
-}
-
-func (m *gatedStreamModel) StreamObject(ctx context.Context, call fantasy.ObjectCall) (fantasy.ObjectStreamResponse, error) {
-	return nil, errors.New("not implemented")
+	events := textEvents(m.text)
+	return func(yield func(fantasy.Event, error) bool) {
+		yieldEvents(events, yield)
+	}
 }
 
 // TestRun_QueuedRunIDPromptRunsRecursivelyAndPublishesRunComplete is the

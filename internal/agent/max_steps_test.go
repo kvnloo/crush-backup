@@ -4,7 +4,7 @@ import (
 	"context"
 	"testing"
 
-	"charm.land/fantasy"
+	fantasyagent "charm.land/fantasy/v2/agent"
 	"github.com/charmbracelet/crush/internal/config"
 	"github.com/stretchr/testify/require"
 )
@@ -17,16 +17,11 @@ func TestRun_MaxStepsEndsRunningTurn(t *testing.T) {
 	env := testEnv(t)
 	model := &longReplayProbeModel{toolSteps: 20}
 	small := &finishStreamModel{text: "title"}
-	echo := fantasy.NewAgentTool(
-		"echo",
-		"Echo the input.",
-		func(_ context.Context, input struct {
-			Message string `json:"message"`
-		}, _ fantasy.ToolCall,
-		) (fantasy.ToolResponse, error) {
-			return fantasy.NewTextResponse("Echo: " + input.Message), nil
-		},
-	)
+	echo := fantasyagent.NewTool("echo", "Echo a message.", func(_ context.Context, in struct {
+		Message string `json:"message"`
+	}) (string, error) {
+		return in.Message, nil
+	})
 	agent := testSessionAgent(env, model, small, "system", echo)
 
 	sess, err := env.sessions.Create(t.Context(), "session")
@@ -41,9 +36,9 @@ func TestRun_MaxStepsEndsRunningTurn(t *testing.T) {
 	require.Len(t, model.recordedCalls(), maxSteps)
 	require.Len(t, result.Steps, maxSteps)
 
-	resp := subAgentResponse(result)
-	require.True(t, resp.IsError)
-	require.Contains(t, resp.Content, subAgentUnfinished)
+	resp, respErr := subAgentResponse(result)
+	require.Error(t, respErr)
+	require.Contains(t, resultText(resp), subAgentUnfinished)
 }
 
 func TestRun_MaxStepsHoldsAcrossCompactions(t *testing.T) {
@@ -53,8 +48,8 @@ func TestRun_MaxStepsHoldsAcrossCompactions(t *testing.T) {
 
 	env := testEnv(t)
 	large := &repeatedCompactionModel{finishStreamModel: finishStreamModel{text: "done"}, limit: 20}
-	probe := fantasy.NewAgentTool("probe", "Return a test result.", func(_ context.Context, _ struct{}, _ fantasy.ToolCall) (fantasy.ToolResponse, error) {
-		return fantasy.NewTextResponse("ok"), nil
+	probe := fantasyagent.NewTool("probe", "Return a test result.", func(_ context.Context, _ struct{}) (string, error) {
+		return "test result", nil
 	})
 	agent := testSessionAgent(env, large, &finishStreamModel{text: "title"}, "system", probe)
 

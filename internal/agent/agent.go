@@ -17,6 +17,7 @@ import (
 	"fmt"
 	"log/slog"
 	"maps"
+	"net/http"
 	"os"
 	"regexp"
 	"slices"
@@ -27,13 +28,9 @@ import (
 	"time"
 
 	"charm.land/catwalk/v3/pkg/catwalk"
-	"charm.land/fantasy"
-	"charm.land/fantasy/providers/anthropic"
-	"charm.land/fantasy/providers/bedrock"
-	"charm.land/fantasy/providers/google"
-	"charm.land/fantasy/providers/openai"
-	"charm.land/fantasy/providers/openrouter"
-	"charm.land/fantasy/providers/vercel"
+	"charm.land/fantasy/v2"
+	hyperv2 "charm.land/fantasy/v2/adapters/hyper"
+	fantasyagent "charm.land/fantasy/v2/agent"
 	"github.com/charmbracelet/crush/internal/agent/hyper"
 	"github.com/charmbracelet/crush/internal/agent/notify"
 	"github.com/charmbracelet/crush/internal/agent/tools"
@@ -50,7 +47,6 @@ import (
 	"github.com/charmbracelet/crush/internal/redact"
 	"github.com/charmbracelet/crush/internal/session"
 	"github.com/charmbracelet/crush/internal/shell"
-	"github.com/charmbracelet/crush/internal/stringext"
 	"github.com/charmbracelet/crush/internal/version"
 	"github.com/charmbracelet/x/ansi"
 )
@@ -103,7 +99,7 @@ type SessionAgentCall struct {
 	// Model is the large model the options below were built for. Run pins
 	// an unset one to the current model on entry.
 	Model            Model
-	ProviderOptions  fantasy.ProviderOptions
+	ProviderOptions  ProviderOptions
 	Attachments      []message.Attachment
 	MaxOutputTokens  int64
 	Temperature      *float64
@@ -155,7 +151,7 @@ type SessionAgentCall struct {
 	// refresh credentials and return nil on success, in which case
 	// fantasy retries the stream transparently. Returning an error
 	// surfaces the original auth error without retry.
-	OnAuthRefresh func(ctx context.Context, err *fantasy.ProviderError) error
+	OnAuthRefresh func(ctx context.Context, err *fantasy.Error) error
 	// continuation is set when Crush queued this call again on its own.
 	continuation continuation
 }
@@ -167,19 +163,19 @@ type SessionAgentCall struct {
 // messaging backend. A local turn (channel == "") keeps every tool,
 // including channel server tools, so a user in the TUI can still ask the
 // agent to send a message through Signal or any other enabled channel.
-func filterToolsForChannel(agentTools []fantasy.AgentTool, channel string, states map[string]mcp.ClientInfo) []fantasy.AgentTool {
+func filterToolsForChannel(agentTools []fantasyagent.Tool, channel string, states map[string]mcp.ClientInfo) []fantasyagent.Tool {
 	if channel == "" {
 		return agentTools
 	}
-	filtered := make([]fantasy.AgentTool, 0, len(agentTools))
+	filtered := make([]fantasyagent.Tool, 0, len(agentTools))
 	for _, agentTool := range agentTools {
-		mcpTool, ok := agentTool.(interface{ MCP() string })
-		if !ok {
+		server := toolMCP(agentTool)
+		if server == "" {
 			filtered = append(filtered, agentTool)
 			continue
 		}
-		state, found := states[mcpTool.MCP()]
-		if !found || !state.Channel || channel == mcpTool.MCP() {
+		state, found := states[server]
+		if !found || !state.Channel || channel == server {
 			filtered = append(filtered, agentTool)
 		}
 	}
@@ -190,9 +186,9 @@ func filterToolsForChannel(agentTools []fantasy.AgentTool, channel string, state
 var ErrSessionIdle = errors.New("session is idle")
 
 type SessionAgent interface {
-	Run(context.Context, SessionAgentCall) (*fantasy.AgentResult, error)
+	Run(context.Context, SessionAgentCall) (*RunResult, error)
 	BeginAccepted(sessionID string) *AcceptedRun
-	SetTools(tools []fantasy.AgentTool)
+	SetTools(tools []fantasyagent.Tool)
 	SetSystemPrompt(systemPrompt string)
 	Cancel(sessionID string)
 	CancelAll()
@@ -203,9 +199,9 @@ type SessionAgent interface {
 	QueuedPromptsList(sessionID string) []string
 	ClearQueue(sessionID string)
 	AddNote(sessionID, text string)
-	Summarize(context.Context, string, Model, string, fantasy.ProviderOptions, func(context.Context, *fantasy.ProviderError) error) error
+	Summarize(context.Context, string, Model, string, ProviderOptions, func(context.Context, *fantasy.Error) error) error
 	RestoreSummarize(context.Context, string) error
-	SummarizePreview(context.Context, string, Model, string, fantasy.ProviderOptions, func(context.Context, *fantasy.ProviderError) error) (compaction.Preview, error)
+	SummarizePreview(context.Context, string, Model, string, ProviderOptions, func(context.Context, *fantasy.Error) error) (compaction.Preview, error)
 	ConfirmSummarize(context.Context, string, compaction.Preview) error
 	DiscardSummarize(context.Context, string, string) error
 	Model() Model
@@ -213,10 +209,13 @@ type SessionAgent interface {
 }
 
 type Model struct {
-	Model      fantasy.LanguageModel
+	Model      fantasy.Model
 	CatwalkCfg catwalk.Model
 	ModelCfg   config.SelectedModel
-	FlatRate   bool
+	// RequestModelID is the model id sent on requests when it differs from
+	// ModelCfg.Model (OpenRouter's ":exacto" suffix).
+	RequestModelID string
+	FlatRate       bool
 	// OAuth is true when the provider signs in by OAuth, so a rejected
 	// credential calls for a new sign-in rather than a config change.
 	OAuth bool
@@ -231,6 +230,14 @@ type Model struct {
 	build *sharedBuild
 }
 
+// modelID returns the model id sent on requests.
+func (m Model) modelID() string {
+	if m.RequestModelID != "" {
+		return m.RequestModelID
+	}
+	return m.ModelCfg.Model
+}
+
 // activeCancel wraps a context.CancelFunc with a unique pointer identity.
 // The pointer is used for compare-and-delete in the dispatch completion path:
 // when a finishing run's deferred cleanup fires, it must only remove its own
@@ -243,7 +250,7 @@ type activeCancel struct {
 type sessionAgent struct {
 	models       func() ModelSet
 	systemPrompt *csync.Value[string]
-	tools        *csync.Slice[fantasy.AgentTool]
+	tools        *csync.Slice[fantasyagent.Tool]
 
 	isSubAgent bool
 	sessions   session.Service
@@ -346,7 +353,7 @@ type SessionAgentOptions struct {
 	// Prompts is every prompt's text, read once at startup. Nil uses the
 	// built-ins.
 	Prompts     map[string]string
-	Tools       []fantasy.AgentTool
+	Tools       []fantasyagent.Tool
 	Notify      pubsub.Publisher[notify.Notification]
 	RunComplete pubsub.Publisher[notify.RunComplete]
 	// Ledger persists session memory for the observer and the renderer. Nil
@@ -711,7 +718,7 @@ func (a *sessionAgent) persistCanceledTurn(ctx context.Context, call SessionAgen
 	assistant, err := a.messages.Create(writeCtx, call.SessionID, message.CreateMessageParams{
 		Role:      message.Assistant,
 		Parts:     []message.ContentPart{},
-		Model:     largeModel.ModelCfg.Model,
+		Model:     largeModel.modelID(),
 		ModelName: a.modelDisplayName(largeModel.ModelCfg),
 		Provider:  largeModel.ModelCfg.Provider,
 	})
@@ -779,11 +786,11 @@ func ValidateCall(call SessionAgentCall) error {
 // stops short.
 func turnFinish(largeModel Model, sessionID string, reason fantasy.FinishReason) (message.FinishReason, string, string) {
 	switch reason {
-	case fantasy.FinishReasonStop:
+	case fantasy.FinishStop:
 		return message.FinishReasonEndTurn, "", ""
-	case fantasy.FinishReasonToolCalls:
+	case fantasy.FinishToolCalls:
 		return message.FinishReasonToolUse, "", ""
-	case fantasy.FinishReasonLength:
+	case fantasy.FinishLength:
 		// The turn looks like a normal, completed answer that simply
 		// stops mid-sentence, so leave a trace in the log even though
 		// the TUI owns the display copy.
@@ -795,7 +802,7 @@ func turnFinish(largeModel Model, sessionID string, reason fantasy.FinishReason)
 			"finish_reason", string(reason),
 		)
 		return message.FinishReasonMaxTokens, "", ""
-	case fantasy.FinishReasonContentFilter:
+	case fantasy.FinishContentFilter:
 		// Provider safety classifier stopped the model
 		// (Anthropic stop_reason=refusal, OpenAI content_filter).
 		// The TUI owns the display copy; we only persist the
@@ -806,7 +813,7 @@ func turnFinish(largeModel Model, sessionID string, reason fantasy.FinishReason)
 			"finish_reason", string(reason),
 		)
 		return message.FinishReasonContentFilter, "", ""
-	case fantasy.FinishReasonError, fantasy.FinishReasonOther:
+	case fantasy.FinishUnknown:
 		// The provider gave up on the response from its own side
 		// (e.g. insufficient_system_resource) but the stream still
 		// completed, so no error reaches the run's error path. Record
@@ -828,7 +835,7 @@ func turnFinish(largeModel Model, sessionID string, reason fantasy.FinishReason)
 	return message.FinishReasonUnknown, "", ""
 }
 
-func (a *sessionAgent) Run(ctx context.Context, call SessionAgentCall) (result *fantasy.AgentResult, retErr error) {
+func (a *sessionAgent) Run(ctx context.Context, call SessionAgentCall) (result *RunResult, retErr error) {
 	if err := ValidateCall(call); err != nil {
 		return nil, err
 	}
@@ -1022,14 +1029,6 @@ func (a *sessionAgent) Run(ctx context.Context, call SessionAgentCall) (result *
 	systemPrompt += mcpInstructions(serverInstructions)
 
 	resultLimit := toolResultLimit(int64(largeModel.CatwalkCfg.ContextWindow))
-	agentTools = markLastToolForCache(capToolResults(agentTools, spillDir, resultLimit), a.getCacheControlOptions())
-
-	agent := fantasy.NewAgent(
-		largeModel.Model,
-		fantasy.WithSystemPrompt(systemPrompt),
-		fantasy.WithTools(agentTools...),
-		fantasy.WithUserAgent(userAgent),
-	)
 
 	sessionLock := sync.Mutex{}
 	a.discardPendingPreview(ctx, call.SessionID)
@@ -1076,6 +1075,16 @@ func (a *sessionAgent) Run(ctx context.Context, call SessionAgentCall) (result *
 	}
 	history, files := a.preparePrompt(view, largeModel.CatwalkCfg.Capabilities.Vision, largeModel.CatwalkCfg.Capabilities.Audio, call.Attachments...)
 	history = append(a.todoReminder(currentSession.Todos), history...)
+	// The current prompt travels as the final user message, after history.
+	promptText := modelContext + message.PromptWithTextAttachments(call.modelPrompt(), call.Attachments)
+	var promptParts []fantasy.Part
+	if promptText != "" {
+		promptParts = append(promptParts, fantasy.TextPart(promptText))
+	}
+	promptParts = append(promptParts, files...)
+	if len(promptParts) > 0 {
+		history = append(history, fantasy.Message{Role: fantasy.RoleUser, Parts: promptParts})
+	}
 
 	startTime := time.Now()
 	a.eventPromptSent(call.SessionID, call.Model)
@@ -1113,34 +1122,34 @@ func (a *sessionAgent) Run(ctx context.Context, call SessionAgentCall) (result *
 			slog.Error("Failed to record tool call start", "error", err)
 		}
 	}
-	// Don't send MaxOutputTokens if 0 — some providers (e.g. LM Studio) reject it
-	var maxOutputTokens *int64
-	if call.MaxOutputTokens > 0 {
-		maxOutputTokens = &call.MaxOutputTokens
-	}
-	result, err = agent.Stream(genCtx, fantasy.AgentStreamCall{
-		// fantasy's Stream ignores WithRepairToolCall, so set it per call.
-		RepairToolCall:   repairToolCall,
-		Prompt:           modelContext + message.PromptWithTextAttachments(call.modelPrompt(), call.Attachments),
-		Files:            files,
-		Messages:         history,
-		Headers:          sessionHeaders(call.SessionID, largeModel.SessionAffinityHeader),
-		ProviderOptions:  call.ProviderOptions,
-		MaxOutputTokens:  maxOutputTokens,
-		TopP:             call.TopP,
-		Temperature:      call.Temperature,
-		PresencePenalty:  call.PresencePenalty,
-		TopK:             call.TopK,
-		FrequencyPenalty: call.FrequencyPenalty,
-		PrepareStep: func(callContext context.Context, options fantasy.PrepareStepFunctionOptions) (_ context.Context, prepared fantasy.PrepareStepResult, err error) {
+	var cfg streamConfig
+	cfg = streamConfig{
+		model:         largeModel,
+		system:        systemPrompt,
+		promptPrefix:  promptPrefix,
+		messages:      history,
+		repair:        repairToolCall,
+		onAuthRefresh: call.OnAuthRefresh,
+		onRetry: func(err *fantasy.Error, delay time.Duration) {
+			logRetryWarning(err, delay)
+			// Reset streamed content so the retried response doesn't
+			// concatenate with partial content from the failed attempt.
+			// On the final attempt (no more retries), any partial content
+			// stays in the message as useful context beneath the error.
+			currentAssistant.ResetStreamedContent()
+			if updateErr := a.messages.Update(genCtx, *currentAssistant); updateErr != nil {
+				slog.Error("Failed to reset message on retry", "error", updateErr)
+			}
+		},
+		prepareStep: func(callContext context.Context, msgs []fantasy.Message) (context.Context, []fantasy.Message, error) {
 			// Use latest tools (updated by SetTools when MCP tools
 			// change), filtered for the session's channel and minus MCP
 			// servers disabled for this repository.
-			prepared.Tools = reportToolStarts(a.filterDisabledMCPTools(
+			stepTools := reportToolStarts(a.filterDisabledMCPTools(
 				callContext,
 				filterToolsForChannel(a.tools.Copy(), call.Channel, a.mcp.GetStates()),
 			), startToolCall)
-			prepared.Tools = markLastToolForCache(capToolResults(prepared.Tools, spillDir, resultLimit), a.getCacheControlOptions())
+			stepTools = markLastToolForCache(capToolResults(stepTools, spillDir, resultLimit))
 
 			// Drain queued follow-up prompts for this step. Calls covered
 			// by a cancel recorded while they sat in the queue are dropped:
@@ -1160,65 +1169,49 @@ func (a *sessionAgent) Run(ctx context.Context, call SessionAgentCall) (result *
 				queued, note := midTurnCall(queued)
 				userMessage, createErr := a.createUserMessage(callContext, queued, note)
 				if createErr != nil {
-					return callContext, prepared, createErr
+					return callContext, msgs, createErr
 				}
 				foldedMessages = append(foldedMessages, userMessage.ToAIMessage()...)
 			}
 
 			if len(foldedMessages) > 0 {
 				foldedPromptInsertions = append(foldedPromptInsertions, foldedPromptInsertion{
-					index:    len(options.Messages),
+					index:    len(msgs),
 					messages: foldedMessages,
 				})
 			}
 
-			prepared.Messages = applyFoldedPromptInsertions(options.Messages, foldedPromptInsertions)
-			prepared.Messages = uniqueMessageToolCallIDs(prepared.Messages)
-			for i := range prepared.Messages {
-				prepared.Messages[i].ProviderOptions = nil
-			}
-
-			prepared.Messages = dropEmptyToolMedia(prepared.Messages)
-			prepared.Messages = a.workaroundProviderMediaLimitations(prepared.Messages, largeModel)
-
-			lastSystemRoleInx := 0
-			systemMessageUpdated := false
-			for i, msg := range prepared.Messages {
-				// Only add cache control to the last message.
-				if msg.Role == fantasy.MessageRoleSystem {
-					lastSystemRoleInx = i
-				} else if !systemMessageUpdated {
-					prepared.Messages[lastSystemRoleInx].ProviderOptions = a.getCacheControlOptions()
-					systemMessageUpdated = true
-				}
-				// Than add cache control to the last 2 messages.
-				if i > len(prepared.Messages)-3 {
-					prepared.Messages[i].ProviderOptions = a.getCacheControlOptions()
+			preparedMessages := applyFoldedPromptInsertions(msgs, foldedPromptInsertions)
+			preparedMessages = uniqueMessageToolCallIDs(preparedMessages)
+			preparedMessages = dropEmptyToolMedia(preparedMessages)
+			if cacheHintsEnabled() {
+				// Cache breakpoints on the last 2 messages; the system
+				// prompt is marked in the request builder.
+				for i := range preparedMessages {
+					if i > len(preparedMessages)-3 {
+						markLastPartCached(&preparedMessages[i])
+					}
 				}
 			}
-
-			if promptPrefix != "" {
-				prepared.Messages = append([]fantasy.Message{fantasy.NewSystemMessage(promptPrefix)}, prepared.Messages...)
-			}
-			prepared.Tools = wrapToolsWithCacheWarmer(
-				prepared.Tools,
-				newCacheWarmer(largeModel, prepared.Messages, prepared.Tools, call.ProviderOptions, sessionHeaders(call.SessionID, largeModel.SessionAffinityHeader), cacheWarmEvery),
+			stepTools = wrapToolsWithCacheWarmer(
+				stepTools,
+				newCacheWarmer(largeModel, systemPrompt, promptPrefix, preparedMessages, stepTools, call.ProviderOptions, sessionHeaders(call.SessionID, largeModel.SessionAffinityHeader), cacheWarmEvery),
 			)
+			cfg.tools = stepTools
 
 			sessionLock.Lock()
-			stepMessages = cloneFantasyMessages(prepared.Messages)
+			stepMessages = cloneFantasyMessages(preparedMessages)
 			sessionLock.Unlock()
 
-			var assistantMsg message.Message
-			assistantMsg, err = a.messages.Create(callContext, call.SessionID, message.CreateMessageParams{
+			assistantMsg, createErr := a.messages.Create(callContext, call.SessionID, message.CreateMessageParams{
 				Role:      message.Assistant,
 				Parts:     []message.ContentPart{},
-				Model:     largeModel.ModelCfg.Model,
+				Model:     largeModel.modelID(),
 				ModelName: a.modelDisplayName(largeModel.ModelCfg),
 				Provider:  largeModel.ModelCfg.Provider,
 			})
-			if err != nil {
-				return callContext, prepared, err
+			if createErr != nil {
+				return callContext, preparedMessages, createErr
 			}
 			callContext = context.WithValue(callContext, tools.MessageIDContextKey, assistantMsg.ID)
 			callContext = context.WithValue(callContext, tools.ChannelContextKey, call.Channel)
@@ -1228,29 +1221,25 @@ func (a *sessionAgent) Run(ctx context.Context, call SessionAgentCall) (result *
 			// concurrent session swapping the shared tool list cannot misreport.
 			callContext = context.WithValue(callContext, tools.RunModelContextKey, largeModel.ModelCfg)
 			currentAssistant = &assistantMsg
-			return callContext, prepared, err
+			return callContext, preparedMessages, nil
 		},
-		OnReasoningStart: func(id string, reasoning fantasy.ReasoningContent) error {
-			currentAssistant.AppendReasoningContent(reasoning.Text)
-			return a.messages.Update(genCtx, *currentAssistant)
-		},
-		OnReasoningDelta: func(id string, text string) error {
+		onReasoningDelta: func(text string) error {
 			currentAssistant.AppendReasoningContent(text)
 			return a.messages.Update(genCtx, *currentAssistant)
 		},
-		OnReasoningEnd: func(id string, reasoning fantasy.ReasoningContent) error {
+		onReasoningEnd: func(reasoning fantasy.Reasoning) error {
 			storeReasoningMetadata(currentAssistant, reasoning)
+			if reasoning.Producer != "" {
+				currentAssistant.SetReasoningProducer(reasoning.Producer)
+			}
 			currentAssistant.FinishThinking()
 			return a.messages.Update(genCtx, *currentAssistant)
 		},
-		OnTextDelta: func(id string, text string) error {
-			// Strip the leading newline only when printing. This is
-			// particularly important in non-interactive mode where leading
-			// newlines are very visible.
+		onTextDelta: func(text string) error {
 			currentAssistant.AppendContent(text)
 			return a.messages.Update(genCtx, *currentAssistant)
 		},
-		OnToolInputStart: func(id string, toolName string) error {
+		onToolInputStart: func(id string, toolName string) error {
 			toolCall := message.ToolCall{
 				ID:               id,
 				Name:             toolName,
@@ -1262,32 +1251,14 @@ func (a *sessionAgent) Run(ctx context.Context, call SessionAgentCall) (result *
 			// even if the request is canceled mid-stream
 			return a.messages.Update(ctx, *currentAssistant)
 		},
-		OnRetry: func(err *fantasy.ProviderError, delay time.Duration) {
-			slog.Warn("Provider request failed, retrying", providerRetryLogFields(err, delay)...)
-			// Reset streamed content so the retried response doesn't
-			// concatenate with partial content from the failed attempt.
-			// On the final attempt (no more retries), any partial content
-			// stays in the message as useful context beneath the error.
-			currentAssistant.ResetStreamedContent()
-			if updateErr := a.messages.Update(genCtx, *currentAssistant); updateErr != nil {
-				slog.Error("Failed to reset message on retry", "error", updateErr)
-			}
-		},
-		OnAuthRefresh: call.OnAuthRefresh,
-		ModelProvider: func() fantasy.LanguageModel {
-			slog.Info("ModelProvider called",
-				"provider", largeModel.ModelCfg.Provider,
-				"model", largeModel.ModelCfg.Model)
-			return largeModel.latest()
-		},
-		OnToolCall: func(tc fantasy.ToolCallContent) error {
-			input, wasSanitized := sanitizeToolInput(tc.ToolName, tc.ToolCallID, tc.Input)
+		onToolCall: func(tc fantasy.ToolCall) error {
+			input, wasSanitized := sanitizeToolInput(tc.Name, tc.ID, string(tc.Input))
 			if wasSanitized {
-				sanitizedToolCalls.Set(tc.ToolCallID, true)
+				sanitizedToolCalls.Set(tc.ID, true)
 			}
 			toolCall := message.ToolCall{
-				ID:               tc.ToolCallID,
-				Name:             tc.ToolName,
+				ID:               tc.ID,
+				Name:             tc.Name,
 				Input:            input,
 				ProviderExecuted: false,
 				Finished:         true,
@@ -1297,9 +1268,9 @@ func (a *sessionAgent) Run(ctx context.Context, call SessionAgentCall) (result *
 			// even if the request is canceled mid-stream
 			return a.messages.Update(ctx, *currentAssistant)
 		},
-		OnToolResult: func(result fantasy.ToolResultContent) error {
+		onToolResult: func(result toolResultEvent) error {
 			toolResult := a.convertToToolResult(result)
-			if _, ok := sanitizedToolCalls.Get(result.ToolCallID); ok {
+			if _, ok := sanitizedToolCalls.Get(result.Result.CallID); ok {
 				toolResult.Content = "Tool call failed: arguments were not valid JSON. Please check your tool call format and try again."
 				toolResult.IsError = true
 			} else if toolResult.IsError && genCtx.Err() != nil {
@@ -1320,30 +1291,21 @@ func (a *sessionAgent) Run(ctx context.Context, call SessionAgentCall) (result *
 				},
 			})
 			if createMsgErr == nil {
-				answeredToolCalls.Set(result.ToolCallID, struct{}{})
+				answeredToolCalls.Set(result.Result.CallID, struct{}{})
 			}
 			return createMsgErr
 		},
-		OnStepFinish: func(stepResult fantasy.StepResult) error {
-			for _, w := range stepResult.Warnings {
-				slog.Warn("Provider warning", "type", w.Type, "message", w.Message)
-			}
-			finishReason, finishMessage, finishDetails := turnFinish(largeModel, call.SessionID, stepResult.FinishReason)
+		onStepFinish: func(stepResult StepResult) error {
+			finishReason, finishMessage, finishDetails := turnFinish(largeModel, call.SessionID, stepResult.Response.Finish)
 			// If a tool result halted the turn (e.g. a hook halt or a
-			// permission denial), the step ends on FinishReasonToolCalls but
+			// permission denial), the step ends on FinishReasonToolUse but
 			// the model will not be called again. Treat it as the end of the
 			// turn so the UI can render the assistant footer.
-			if finishReason == message.FinishReasonToolUse {
-				for _, tr := range stepResult.Content.ToolResults() {
-					if tr.StopTurn {
-						finishReason = message.FinishReasonEndTurn
-						break
-					}
-				}
+			if finishReason == message.FinishReasonToolUse && stepResult.Halt {
+				finishReason = message.FinishReasonEndTurn
 			}
 			currentAssistant.AddFinish(finishReason, finishMessage, finishDetails)
-			setPrismModel(currentAssistant, extractPrismModel(stepResult.ProviderMetadata))
-			currentAssistant.PrismHypercreditSavings, currentAssistant.PrismDollarSavings = extractPrismSavings(stepResult.ProviderMetadata)
+			setPrismFromInfo(currentAssistant, stepResult.Response.Info)
 			sessionLock.Lock()
 			defer sessionLock.Unlock()
 
@@ -1352,8 +1314,8 @@ func (a *sessionAgent) Run(ctx context.Context, call SessionAgentCall) (result *
 				return getSessionErr
 			}
 			usage, estimated := fallbackStepUsage(stepMessages, stepResult)
-			pricingModel := a.modelForStepCost(largeModel, stepResult.ProviderMetadata)
-			a.updateSessionUsage(pricingModel, &updatedSession, usage, a.openrouterCost(stepResult.ProviderMetadata), estimated)
+			pricingModel := a.modelForStepCost(largeModel, stepResult.Response.Info)
+			a.updateSessionUsage(pricingModel, &updatedSession, usage, reportedCost(usage), estimated)
 			_, sessionErr := a.sessions.Save(ctx, updatedSession)
 			if sessionErr != nil {
 				return sessionErr
@@ -1361,8 +1323,8 @@ func (a *sessionAgent) Run(ctx context.Context, call SessionAgentCall) (result *
 			currentSession = updatedSession
 			return a.messages.Update(genCtx, *currentAssistant)
 		},
-		StopWhen: []fantasy.StopCondition{
-			func(steps []fantasy.StepResult) bool {
+		stopWhen: []func(steps []StepResult) bool{
+			func(steps []StepResult) bool {
 				if a.disableAutoSummarize {
 					return false
 				}
@@ -1388,14 +1350,30 @@ func (a *sessionAgent) Run(ctx context.Context, call SessionAgentCall) (result *
 				shouldSummarize = true
 				return true
 			},
-			func(steps []fantasy.StepResult) bool {
+			func(steps []StepResult) bool {
 				return hasRepeatedToolCalls(steps, loopDetectionWindowSize, loopDetectionMaxRepeats)
 			},
-			func(steps []fantasy.StepResult) bool {
+			func(steps []StepResult) bool {
 				return call.MaxSteps > 0 && call.continuation.stepsTaken+len(steps) >= call.MaxSteps
 			},
 		},
-	})
+	}
+	// Request settings shared by every step of this turn.
+	var maxTokens int
+	if call.MaxOutputTokens > 0 {
+		maxTokens = int(call.MaxOutputTokens)
+	}
+	cfg.request = &fantasy.Request{
+		Model:       largeModel.modelID(),
+		MaxTokens:   maxTokens,
+		Temperature: call.Temperature,
+		TopP:        call.TopP,
+		TopK:        topKInt(call.TopK),
+		Header:      headerMap(sessionHeaders(call.SessionID, largeModel.SessionAffinityHeader)),
+	}
+	call.ProviderOptions.apply(cfg.request)
+
+	result, err = runStream(genCtx, &cfg)
 
 	a.eventPromptResponded(call.SessionID, call.Model, time.Since(startTime).Truncate(time.Second))
 	if err == nil && tooSmall != nil {
@@ -1665,7 +1643,7 @@ func (a *sessionAgent) Run(ctx context.Context, call SessionAgentCall) (result *
 // Summarize compacts the session on the user's request with model, which
 // must be the model opts were built for, and adopts the checkpoint it writes.
 // It returns ErrCompactionBlocked when a PreCompact hook blocks it.
-func (a *sessionAgent) Summarize(ctx context.Context, sessionID string, model Model, instructions string, opts fantasy.ProviderOptions, onAuthRefresh func(context.Context, *fantasy.ProviderError) error) error {
+func (a *sessionAgent) Summarize(ctx context.Context, sessionID string, model Model, instructions string, opts ProviderOptions, onAuthRefresh func(context.Context, *fantasy.Error) error) error {
 	if a.HasPendingWork(sessionID) {
 		return ErrSessionBusy
 	}
@@ -1676,32 +1654,28 @@ func (a *sessionAgent) Summarize(ctx context.Context, sessionID string, model Mo
 // SummarizePreview writes a checkpoint without adopting it. The session keeps
 // its full history until ConfirmSummarize, so a preview the user rejects or
 // abandons costs the row and nothing else.
-func (a *sessionAgent) SummarizePreview(ctx context.Context, sessionID string, model Model, instructions string, opts fantasy.ProviderOptions, onAuthRefresh func(context.Context, *fantasy.ProviderError) error) (compaction.Preview, error) {
+func (a *sessionAgent) SummarizePreview(ctx context.Context, sessionID string, model Model, instructions string, opts ProviderOptions, onAuthRefresh func(context.Context, *fantasy.Error) error) (compaction.Preview, error) {
 	if a.HasPendingWork(sessionID) {
 		return compaction.Preview{}, ErrSessionBusy
 	}
 	return a.runSummarize(ctx, model, sessionID, compactTriggerManual, instructions, opts, onAuthRefresh, false)
 }
 
-// withoutAnthropicThinking returns a copy of opts with Anthropic thinking off.
+// withoutAnthropicThinking returns a copy of opts with reasoning off.
 // With its signed thinking stripped, a region cut inside a tool loop would end
 // on an assistant turn that thinking requires to open with a thinking block.
-func withoutAnthropicThinking(opts fantasy.ProviderOptions) fantasy.ProviderOptions {
-	o, ok := opts[anthropic.Name].(*anthropic.ProviderOptions)
-	if !ok || o == nil || (o.Thinking == nil && o.Effort == nil) {
+func withoutAnthropicThinking(opts ProviderOptions) ProviderOptions {
+	if opts.Reasoning == nil {
 		return opts
 	}
-	off := *o
-	off.Thinking, off.Effort = nil, nil
-	opts = maps.Clone(opts)
-	opts[anthropic.Name] = &off
+	opts.Reasoning = nil
 	return opts
 }
 
 // runSummarize compacts the session with largeModel, which must be the model
 // opts were built for. Unless commit is set, the checkpoint is written but the
 // session does not adopt it.
-func (a *sessionAgent) runSummarize(ctx context.Context, largeModel Model, sessionID, trigger, instructions string, opts fantasy.ProviderOptions, onAuthRefresh func(context.Context, *fantasy.ProviderError) error, commit bool) (compaction.Preview, error) {
+func (a *sessionAgent) runSummarize(ctx context.Context, largeModel Model, sessionID, trigger, instructions string, opts ProviderOptions, onAuthRefresh func(context.Context, *fantasy.Error) error, commit bool) (compaction.Preview, error) {
 	systemPromptPrefix := largeModel.SystemPromptPrefix
 
 	a.discardPendingPreview(ctx, sessionID)
@@ -1790,11 +1764,12 @@ func (a *sessionAgent) runSummarize(ctx context.Context, largeModel Model, sessi
 	// rejects the blocks. Only signed thinking goes: providers such as Kimi
 	// require plain reasoning on tool-call turns.
 	for i := range aiMsgs {
-		aiMsgs[i].Content = slices.DeleteFunc(aiMsgs[i].Content, func(part fantasy.MessagePart) bool {
-			return part.GetType() == fantasy.ContentTypeReasoning && anthropic.GetReasoningMetadata(part.Options()) != nil
+		aiMsgs[i].Parts = slices.DeleteFunc(aiMsgs[i].Parts, func(part fantasy.Part) bool {
+			return part.Kind == fantasy.PartReasoning && part.Reasoning != nil &&
+				(part.Reasoning.From("messages", "") || part.Reasoning.From("generatecontent", ""))
 		})
 	}
-	aiMsgs = slices.DeleteFunc(aiMsgs, func(msg fantasy.Message) bool { return len(msg.Content) == 0 })
+	aiMsgs = slices.DeleteFunc(aiMsgs, func(msg fantasy.Message) bool { return len(msg.Parts) == 0 })
 
 	// Compaction is a visible pause, and a failed one is worse than a silent
 	// one, so observers are told when it starts and - always, including on
@@ -1817,11 +1792,6 @@ func (a *sessionAgent) runSummarize(ctx context.Context, largeModel Model, sessi
 		}
 	}()
 
-	agent := fantasy.NewAgent(
-		largeModel.Model,
-		fantasy.WithSystemPrompt(promptOrBuiltin(a.prompts, "summary")),
-		fantasy.WithUserAgent(userAgent),
-	)
 	summaryMessage, err := a.messages.Create(ctx, sessionID, message.CreateMessageParams{
 		Role:             message.Assistant,
 		Model:            largeModel.ModelCfg.Model,
@@ -1898,48 +1868,48 @@ func (a *sessionAgent) runSummarize(ctx context.Context, largeModel Model, sessi
 		last:     time.Now().Add(-progressInterval), // the first delta always reports
 	}
 
-	resp, err := agent.Stream(genCtx, fantasy.AgentStreamCall{
-		Prompt:          summaryPromptText,
-		MaxOutputTokens: &checkpointTokens,
-		Messages:        aiMsgs,
-		Headers:         sessionHeaders(sessionID, largeModel.SessionAffinityHeader),
-		ProviderOptions: withoutAnthropicThinking(opts),
-		OnAuthRefresh:   onAuthRefresh,
-		ModelProvider: func() fantasy.LanguageModel {
-			return largeModel.latest()
-		},
-		PrepareStep: func(callContext context.Context, options fantasy.PrepareStepFunctionOptions) (_ context.Context, prepared fantasy.PrepareStepResult, err error) {
-			prepared.Messages = options.Messages
-			if systemPromptPrefix != "" {
-				prepared.Messages = append([]fantasy.Message{fantasy.NewSystemMessage(systemPromptPrefix)}, prepared.Messages...)
-			}
-			return callContext, prepared, nil
-		},
-		OnReasoningDelta: func(id string, text string) error {
+	summaryPromptMessage := fantasy.Message{Role: fantasy.RoleUser, Parts: []fantasy.Part{fantasy.TextPart(summaryPromptText)}}
+	summaryReq := &fantasy.Request{
+		Model:     largeModel.modelID(),
+		MaxTokens: int(checkpointTokens),
+		Header:    headerMap(sessionHeaders(sessionID, largeModel.SessionAffinityHeader)),
+	}
+	summaryOpts := withoutAnthropicThinking(opts)
+	summaryOpts.apply(summaryReq)
+	summaryCfg := streamConfig{
+		model:         largeModel,
+		system:        promptOrBuiltin(a.prompts, "summary"),
+		promptPrefix:  systemPromptPrefix,
+		messages:      append(slices.Clone(aiMsgs), summaryPromptMessage),
+		request:       summaryReq,
+		onAuthRefresh: onAuthRefresh,
+		onReasoningDelta: func(text string) error {
 			summaryMessage.AppendReasoningContent(text)
 			if note := progress.advance(0); note != "" {
 				a.publishSummarizing(sessionID, currentSession.Title, false, note)
 			}
 			return a.messages.Update(genCtx, summaryMessage)
 		},
-		OnReasoningEnd: func(id string, reasoning fantasy.ReasoningContent) error {
+		onReasoningEnd: func(reasoning fantasy.Reasoning) error {
 			// Handle anthropic signature.
-			if anthropicData, ok := reasoning.ProviderMetadata["anthropic"]; ok {
-				if signature, ok := anthropicData.(*anthropic.ReasoningOptionMetadata); ok && signature.Signature != "" {
-					summaryMessage.AppendReasoningSignature(signature.Signature)
-				}
+			if len(reasoning.Signature) > 0 {
+				summaryMessage.AppendReasoningSignature(string(reasoning.Signature))
+			}
+			if reasoning.Producer != "" {
+				summaryMessage.SetReasoningProducer(reasoning.Producer)
 			}
 			summaryMessage.FinishThinking()
 			return a.messages.Update(genCtx, summaryMessage)
 		},
-		OnTextDelta: func(id, text string) error {
+		onTextDelta: func(text string) error {
 			summaryMessage.AppendContent(text)
 			if note := progress.advance(len(text)); note != "" {
 				a.publishSummarizing(sessionID, currentSession.Title, false, note)
 			}
 			return a.messages.Update(genCtx, summaryMessage)
 		},
-	})
+	}
+	resp, err := runStream(genCtx, &summaryCfg)
 	if err != nil {
 		isCancelErr := errors.Is(err, context.Canceled)
 		if isCancelErr {
@@ -1983,26 +1953,15 @@ func (a *sessionAgent) runSummarize(ctx context.Context, largeModel Model, sessi
 	var overrideCost *float64
 	if resp != nil {
 		for _, step := range resp.Steps {
-			setPrismModel(&summaryMessage, extractPrismModel(step.ProviderMetadata))
-			summaryMessage.PrismHypercreditSavings, summaryMessage.PrismDollarSavings = extractPrismSavings(step.ProviderMetadata)
-			stepCost := a.openrouterCost(step.ProviderMetadata)
-			if stepCost != nil {
-				newCost := *stepCost
-				if overrideCost != nil {
-					newCost += *overrideCost
-				}
-				overrideCost = &newCost
-			}
+			setPrismFromInfo(&summaryMessage, step.Response.Info)
 		}
-		if hyperCost := a.hyperStepsCost(largeModel, resp.Steps); hyperCost != nil {
-			overrideCost = hyperCost
-		}
+		overrideCost = a.stepsCost(largeModel, resp.Steps)
 
 		// A compaction summary that stopped short is the record the session
 		// goes on reading from, so record and log why it is incomplete
 		// rather than filing it under a clean end_turn. Unknown finishes
 		// (providers that never report one) keep the historical end_turn.
-		finishReason, finishMessage, finishDetails := turnFinish(largeModel, sessionID, resp.Response.FinishReason)
+		finishReason, finishMessage, finishDetails := turnFinish(largeModel, sessionID, resp.Response.Finish)
 		if finishReason == message.FinishReasonUnknown {
 			finishReason = message.FinishReasonEndTurn
 		}
@@ -2188,47 +2147,58 @@ func (a *sessionAgent) DiscardSummarize(ctx context.Context, sessionID, checkpoi
 	return nil
 }
 
-func (a *sessionAgent) getCacheControlOptions() fantasy.ProviderOptions {
+// cacheHintsEnabled reports whether provider cache breakpoints should be
+// attached to requests. Anthropic cache control is disabled by setting
+// CRUSH_DISABLE_ANTHROPIC_CACHE.
+func cacheHintsEnabled() bool {
 	if t, _ := strconv.ParseBool(os.Getenv("CRUSH_DISABLE_ANTHROPIC_CACHE")); t {
-		return fantasy.ProviderOptions{}
+		return false
 	}
-	return fantasy.ProviderOptions{
-		anthropic.Name: &anthropic.ProviderCacheControlOptions{
-			CacheControl: anthropic.CacheControl{Type: "ephemeral"},
-		},
-		bedrock.Name: &anthropic.ProviderCacheControlOptions{
-			CacheControl: anthropic.CacheControl{Type: "ephemeral"},
-		},
-		vercel.Name: &anthropic.ProviderCacheControlOptions{
-			CacheControl: anthropic.CacheControl{Type: "ephemeral"},
-		},
+	return true
+}
+
+// markLastPartCached puts a cache breakpoint on the last part of msg.
+func markLastPartCached(msg *fantasy.Message) {
+	if len(msg.Parts) == 0 {
+		return
 	}
+	msg.Parts[len(msg.Parts)-1].Cache = &fantasy.CacheHint{}
 }
 
 // markLastToolForCache puts the cache marker on the last tool of a
-// request-local copy. The tool objects are shared across sessions and
-// steps, so setting it on them would leave stale markers behind once the
-// last tool changes, pushing requests past Anthropic's 4-marker limit.
-func markLastToolForCache(tools []fantasy.AgentTool, opts fantasy.ProviderOptions) []fantasy.AgentTool {
-	if len(tools) == 0 {
+// request-local copy. Tool objects are shared across sessions and steps, so
+// setting it on them would leave stale markers behind once the last tool
+// changes, pushing requests past Anthropic's 4-marker limit.
+func markLastToolForCache(tools []fantasyagent.Tool) []fantasyagent.Tool {
+	if len(tools) == 0 || !cacheHintsEnabled() {
 		return tools
 	}
 	marked := slices.Clone(tools)
-	marked[len(marked)-1] = &cacheMarkedTool{AgentTool: tools[len(tools)-1], opts: opts}
+	last := marked[len(marked)-1]
+	last.Cache = &fantasy.CacheHint{}
+	marked[len(marked)-1] = last
 	return marked
 }
 
-type cacheMarkedTool struct {
-	fantasy.AgentTool
-	opts fantasy.ProviderOptions
+// headerMap converts a string map to an http.Header.
+func headerMap(headers map[string]string) http.Header {
+	h := make(http.Header, len(headers)+1)
+	for k, v := range headers {
+		h.Set(k, v)
+	}
+	if h.Get("User-Agent") == "" {
+		h.Set("User-Agent", userAgent)
+	}
+	return h
 }
 
-func (t *cacheMarkedTool) ProviderOptions() fantasy.ProviderOptions {
-	return t.opts
-}
-
-func (t *cacheMarkedTool) SetProviderOptions(opts fantasy.ProviderOptions) {
-	t.opts = opts
+// topKInt converts an optional int64 top_k to v2's *int.
+func topKInt(topK *int64) *int {
+	if topK == nil {
+		return nil
+	}
+	k := int(*topK)
+	return &k
 }
 
 // sessionHeaders returns the HTTP headers we use for cache affinity on
@@ -2293,7 +2263,7 @@ func (a *sessionAgent) todoReminder(todos []session.Todo) []fantasy.Message {
 	if a.isSubAgent || len(todos) > 0 {
 		return nil
 	}
-	return []fantasy.Message{fantasy.NewUserMessage(
+	return []fantasy.Message{fantasy.User(
 		fmt.Sprintf(
 			"<system_reminder>%s</system_reminder>",
 			`This is a reminder that your todo list is currently empty. DO NOT mention this to the user explicitly because they are already aware.
@@ -2321,7 +2291,7 @@ func mcpInstructions(byServer map[string]string) string {
 	return "\n\n<mcp-instructions>\n" + b.String() + "\n</mcp-instructions>"
 }
 
-func (a *sessionAgent) preparePrompt(msgs []message.Message, supportsImages, supportsAudio bool, attachments ...message.Attachment) ([]fantasy.Message, []fantasy.FilePart) {
+func (a *sessionAgent) preparePrompt(msgs []message.Message, supportsImages, supportsAudio bool, attachments ...message.Attachment) ([]fantasy.Message, []fantasy.Part) {
 	var history []fantasy.Message
 	// Collect all tool call IDs present in assistant messages, then index
 	// every tool result by its call ID. Tool results are re-emitted right
@@ -2342,41 +2312,34 @@ func (a *sessionAgent) preparePrompt(msgs []message.Message, supportsImages, sup
 			knownToolCallIDs[tc.ID] = struct{}{}
 		}
 	}
-	toolResultsByCall := make(map[string]fantasy.ToolResultPart)
+	toolResultsByCall := make(map[string]fantasy.ToolResult)
 	for _, m := range msgs {
 		if m.Role != message.Tool {
 			continue
 		}
 		for _, aiMsg := range m.ToAIMessage() {
-			for _, part := range aiMsg.Content {
-				tr, ok := fantasy.AsMessagePart[fantasy.ToolResultPart](part)
+			for _, part := range aiMsg.Parts {
+				tr, ok := toolResultOf(part)
 				if !ok {
-					// Tool-role ToAIMessage only emits ToolResultParts today;
-					// log so unexpected parts do not vanish silently.
-					slog.Warn(
-						"Dropping unexpected non-tool-result part from tool message",
-						"part_type", fmt.Sprintf("%T", part),
-					)
 					continue
 				}
-				if _, known := knownToolCallIDs[tr.ToolCallID]; !known {
+				if _, known := knownToolCallIDs[tr.CallID]; !known {
 					slog.Warn(
 						"Dropping orphaned tool result with no matching tool call",
-						"tool_call_id", tr.ToolCallID,
+						"tool_call_id", tr.CallID,
 					)
 					continue
 				}
 				// One result per call: a real result beats an error, since the
 				// usual duplicate is a premature "interrupted" then the output.
-				if kept, seen := toolResultsByCall[tr.ToolCallID]; seen {
-					_, keptIsError := fantasy.AsToolResultOutputType[fantasy.ToolResultOutputContentError](kept.Output)
+				if kept, seen := toolResultsByCall[tr.CallID]; seen {
 					slog.Warn("Dropping duplicate tool result", "session_id", m.SessionID,
-						"tool_call_id", tr.ToolCallID, "kept_later", keptIsError)
-					if !keptIsError {
+						"tool_call_id", tr.CallID, "kept_later", kept.IsError)
+					if !kept.IsError {
 						continue
 					}
 				}
-				toolResultsByCall[tr.ToolCallID] = tr
+				toolResultsByCall[tr.CallID] = tr
 			}
 		}
 	}
@@ -2396,8 +2359,8 @@ func (a *sessionAgent) preparePrompt(msgs []message.Message, supportsImages, sup
 		aiMsgs := m.ToAIMessage()
 		if !supportsImages {
 			for i := range aiMsgs {
-				if aiMsgs[i].Role == fantasy.MessageRoleUser {
-					aiMsgs[i].Content = filterFileParts(aiMsgs[i].Content)
+				if aiMsgs[i].Role == fantasy.RoleUser {
+					aiMsgs[i].Parts = filterFileParts(aiMsgs[i].Parts)
 				}
 			}
 		}
@@ -2408,7 +2371,7 @@ func (a *sessionAgent) preparePrompt(msgs []message.Message, supportsImages, sup
 		}
 	}
 
-	var files []fantasy.FilePart
+	var files []fantasy.Part
 	for _, attachment := range attachments {
 		if attachment.IsText() {
 			continue
@@ -2420,21 +2383,27 @@ func (a *sessionAgent) preparePrompt(msgs []message.Message, supportsImages, sup
 		} else if !supportsImages {
 			continue
 		}
-		files = append(files, fantasy.FilePart{
-			Filename:  attachment.FileName,
-			Data:      attachment.Content,
-			MediaType: attachment.MimeType,
-		})
+		file := fantasy.FilePart(attachment.MimeType, attachment.Content)
+		file.File.Name = attachment.FileName
+		files = append(files, file)
 	}
 
 	return history, files
+}
+
+// toolResultOf returns the tool result a part holds.
+func toolResultOf(part fantasy.Part) (fantasy.ToolResult, bool) {
+	if part.Kind != fantasy.PartToolResult || part.ToolResult == nil {
+		return fantasy.ToolResult{}, false
+	}
+	return *part.ToolResult, true
 }
 
 // filterDisabledMCPTools removes tools from MCP servers disabled via the
 // "Toggle MCPs" dialog. The override set is repository-scoped and shared
 // by every session in the repository, including subagent sessions.
 // Connections are left untouched; only the tool list changes.
-func (a *sessionAgent) filterDisabledMCPTools(ctx context.Context, toolList []fantasy.AgentTool) []fantasy.AgentTool {
+func (a *sessionAgent) filterDisabledMCPTools(ctx context.Context, toolList []fantasyagent.Tool) []fantasyagent.Tool {
 	disabledServers, err := a.sessions.MCPDisabledServers(ctx)
 	if err != nil {
 		slog.Error("Failed to list disabled MCP servers", "error", err)
@@ -2447,10 +2416,10 @@ func (a *sessionAgent) filterDisabledMCPTools(ctx context.Context, toolList []fa
 	for _, name := range disabledServers {
 		disabled[name] = struct{}{}
 	}
-	filtered := make([]fantasy.AgentTool, 0, len(toolList))
+	filtered := make([]fantasyagent.Tool, 0, len(toolList))
 	for _, t := range toolList {
-		if mcpTool, ok := t.(*tools.Tool); ok {
-			if _, off := disabled[mcpTool.MCP()]; off {
+		if server := toolMCP(t); server != "" {
+			if _, off := disabled[server]; off {
 				continue
 			}
 		}
@@ -2459,13 +2428,13 @@ func (a *sessionAgent) filterDisabledMCPTools(ctx context.Context, toolList []fa
 	return filtered
 }
 
-// filterFileParts removes fantasy.FilePart entries from a slice of message
-// parts. Used to strip image attachments from historical user messages when
-// the current model does not support them.
-func filterFileParts(parts []fantasy.MessagePart) []fantasy.MessagePart {
-	filtered := make([]fantasy.MessagePart, 0, len(parts))
+// filterFileParts removes file parts from a slice of message parts. Used to
+// strip image attachments from historical user messages when the current
+// model does not support them.
+func filterFileParts(parts []fantasy.Part) []fantasy.Part {
+	filtered := make([]fantasy.Part, 0, len(parts))
 	for _, part := range parts {
-		if _, ok := fantasy.AsMessagePart[fantasy.FilePart](part); ok {
+		if part.Kind == fantasy.PartFile {
 			continue
 		}
 		filtered = append(filtered, part)
@@ -2750,15 +2719,18 @@ func hasUserTextMessage(msgs []message.Message) bool {
 // model, so a title call honors them (e.g. turning thinking off) without
 // picking up the reasoning settings a normal run adds. Nil when the agent
 // has no config store.
-func (a *sessionAgent) titleProviderOptions(model Model) fantasy.ProviderOptions {
+func (a *sessionAgent) titleProviderOptions(model Model) ProviderOptions {
 	if a.cfg == nil {
-		return nil
+		return ProviderOptions{}
 	}
 	cfg := a.cfg.Config()
 	if cfg == nil {
-		return nil
+		return ProviderOptions{}
 	}
-	providerCfg, _ := cfg.Providers.Get(model.ModelCfg.Provider)
+	providerCfg, ok := cfg.Providers.Get(model.ModelCfg.Provider)
+	if !ok {
+		return ProviderOptions{}
+	}
 	return userProviderOptions(model, providerCfg)
 }
 
@@ -2798,27 +2770,7 @@ func (a *sessionAgent) generateTitle(ctx context.Context, sessionID string, user
 	var systemPromptPrefix string
 	titlePrompt := promptOrBuiltin(a.prompts, "title")
 
-	newAgent := func(m fantasy.LanguageModel, p string, tok int64) fantasy.Agent {
-		return fantasy.NewAgent(
-			m,
-			fantasy.WithSystemPrompt(p+"\n /no_think"),
-			fantasy.WithMaxOutputTokens(tok),
-			fantasy.WithUserAgent(userAgent),
-		)
-	}
-
-	streamCall := fantasy.AgentStreamCall{
-		Prompt: fmt.Sprintf("Generate a concise title for the following content:\n\n%s\n <think>\n\n</think>", userPrompt),
-		PrepareStep: func(callCtx context.Context, opts fantasy.PrepareStepFunctionOptions) (_ context.Context, prepared fantasy.PrepareStepResult, err error) {
-			prepared.Messages = opts.Messages
-			if systemPromptPrefix != "" {
-				prepared.Messages = append([]fantasy.Message{
-					fantasy.NewSystemMessage(systemPromptPrefix),
-				}, prepared.Messages...)
-			}
-			return callCtx, prepared, nil
-		},
-	}
+	titleRequestText := fmt.Sprintf("Generate a concise title for the following content:\n\n%s\n  thinking\n\n", userPrompt)
 
 	type modelAttempt struct {
 		name  string
@@ -2829,7 +2781,7 @@ func (a *sessionAgent) generateTitle(ctx context.Context, sessionID string, user
 		{"large", largeModel},
 	}
 
-	var resp *fantasy.AgentResult
+	var resp *RunResult
 	var err error
 	var model Model
 	var success bool
@@ -2839,15 +2791,24 @@ func (a *sessionAgent) generateTitle(ctx context.Context, sessionID string, user
 			tok = attempt.model.CatwalkCfg.DefaultMaxTokens
 		}
 		systemPromptPrefix = attempt.model.SystemPromptPrefix
-		agent := newAgent(attempt.model.Model, titlePrompt, tok)
 		// The small and large models may sit on different providers, so
 		// each attempt carries its own provider's session headers and
 		// provider options.
-		call := streamCall
-		call.Headers = sessionHeaders(sessionID, attempt.model.SessionAffinityHeader)
-		call.ProviderOptions = a.titleProviderOptions(attempt.model)
-		resp, err = agent.Stream(ctx, call)
-		if err == nil && resp.Response.FinishReason != fantasy.FinishReasonLength {
+		req := &fantasy.Request{
+			Model:     attempt.model.ModelCfg.Model,
+			MaxTokens: int(tok),
+			Header:    headerMap(sessionHeaders(sessionID, attempt.model.SessionAffinityHeader)),
+		}
+		a.titleProviderOptions(attempt.model).apply(req)
+		cfg := streamConfig{
+			model:        attempt.model,
+			system:       titlePrompt + "\n /no_think",
+			promptPrefix: systemPromptPrefix,
+			messages:     []fantasy.Message{fantasy.User(titleRequestText)},
+			request:      req,
+		}
+		resp, err = runStream(ctx, &cfg)
+		if err == nil && resp.Response.Finish != fantasy.FinishLength {
 			model = attempt.model
 			slog.Debug("Generated title with " + attempt.name + " model")
 			success = true
@@ -2866,7 +2827,7 @@ func (a *sessionAgent) generateTitle(ctx context.Context, sessionID string, user
 
 	// Clean up title.
 	var title string
-	title = strings.ReplaceAll(resp.Response.Content.Text(), "\n", " ")
+	title = strings.ReplaceAll(resp.Response.Message.Text(), "\n", " ")
 
 	// Remove thinking tags if present.
 	title = thinkTagRegex.ReplaceAllString(title, "")
@@ -2886,20 +2847,7 @@ func (a *sessionAgent) generateTitle(ctx context.Context, sessionID string, user
 	}
 
 	// Calculate usage and cost.
-	var overrideCost *float64
-	for _, step := range resp.Steps {
-		stepCost := a.openrouterCost(step.ProviderMetadata)
-		if stepCost != nil {
-			newCost := *stepCost
-			if overrideCost != nil {
-				newCost += *overrideCost
-			}
-			overrideCost = &newCost
-		}
-	}
-	if hyperCost := a.hyperStepsCost(model, resp.Steps); hyperCost != nil {
-		overrideCost = hyperCost
-	}
+	overrideCost := a.stepsCost(model, resp.Steps)
 
 	cost := usageCost(model.CatwalkCfg.Pricing, resp.TotalUsage)
 
@@ -2926,17 +2874,14 @@ func (a *sessionAgent) generateTitle(ctx context.Context, sessionID string, user
 	titleSaved = true
 }
 
-func (a *sessionAgent) openrouterCost(metadata fantasy.ProviderMetadata) *float64 {
-	openrouterMetadata, ok := metadata[openrouter.Name]
-	if !ok {
+// reportedCost returns the cost the provider itself reported for usage, or
+// nil when it reported none.
+func reportedCost(usage fantasy.Usage) *float64 {
+	if usage.CostUSD == 0 {
 		return nil
 	}
-
-	opts, ok := openrouterMetadata.(*openrouter.ProviderMetadata)
-	if !ok {
-		return nil
-	}
-	return &opts.Usage.Cost
+	cost := usage.CostUSD
+	return &cost
 }
 
 // prismModel describes the model that actually served a turn, as reported
@@ -2958,26 +2903,12 @@ func setPrismModel(msg *message.Message, prism prismModel) {
 	msg.PrismModelEffortName = prism.EffortName
 }
 
-// extractPrismModel returns the ID, name, and reasoning effort of the model
-// that actually served the turn, as reported by the Hyper Prism model
-// router headers, or zero values when the turn was not routed through a
-// Prism model. The effort fields are empty whenever the router did not
-// report them, even when the model ID and name are present.
-func extractPrismModel(metadata fantasy.ProviderMetadata) prismModel {
-	openaiMeta, ok := metadata[openai.Name]
-	if !ok {
-		return prismModel{}
+// setPrismFromInfo records the routed model and savings a step reported.
+func setPrismFromInfo(msg *message.Message, info fantasy.ResponseInfo) {
+	if prism, ok := hyperv2.Prism(info); ok {
+		setPrismModel(msg, prismModel{ID: prism.ModelID, Name: prism.ModelName, EffortID: prism.EffortID, EffortName: prism.EffortName})
+		msg.PrismHypercreditSavings, msg.PrismDollarSavings = prism.CreditSavings, prism.DollarSavings
 	}
-	pm, ok := openaiMeta.(*openai.ProviderMetadata)
-	if !ok {
-		return prismModel{}
-	}
-	var prism prismModel
-	_ = pm.ExtraField(hyper.PrismModelIDField, &prism.ID)
-	_ = pm.ExtraField(hyper.PrismModelNameField, &prism.Name)
-	_ = pm.ExtraField(hyper.PrismModelEffortIDField, &prism.EffortID)
-	_ = pm.ExtraField(hyper.PrismModelEffortNameField, &prism.EffortName)
-	return prism
 }
 
 // modelDisplayName resolves the display name of a model from the
@@ -2996,19 +2927,19 @@ func (a *sessionAgent) modelDisplayName(model config.SelectedModel) string {
 	return model.Model
 }
 
-func (a *sessionAgent) modelForStepCost(model Model, metadata fantasy.ProviderMetadata) Model {
+func (a *sessionAgent) modelForStepCost(model Model, info fantasy.ResponseInfo) Model {
 	if model.ModelCfg.Provider != hyper.Name || a.cfg == nil {
 		return model
 	}
-	routedModelID := extractPrismModel(metadata).ID
-	if routedModelID == "" {
+	prism, ok := hyperv2.Prism(info)
+	if !ok || prism.ModelID == "" {
 		return model
 	}
 	cfg := a.cfg.Config()
 	if cfg == nil {
 		return model
 	}
-	routedModel := cfg.GetModel(hyper.Name, routedModelID)
+	routedModel := cfg.GetModel(hyper.Name, prism.ModelID)
 	if routedModel == nil {
 		return model
 	}
@@ -3016,50 +2947,41 @@ func (a *sessionAgent) modelForStepCost(model Model, metadata fantasy.ProviderMe
 	return model
 }
 
-func (a *sessionAgent) hyperStepsCost(model Model, steps []fantasy.StepResult) *float64 {
+// stepsCost sums the provider-reported cost of a run's steps, or the Hyper
+// Prism cost when the run was routed through Hyper; nil when neither
+// reported a cost.
+func (a *sessionAgent) stepsCost(model Model, steps []StepResult) *float64 {
+	var overrideCost *float64
+	for _, step := range steps {
+		if stepCost := reportedCost(step.Response.Usage); stepCost != nil {
+			if overrideCost == nil {
+				overrideCost = new(float64)
+			}
+			*overrideCost += *stepCost
+		}
+	}
+	if hyperCost := a.hyperStepsCost(model, steps); hyperCost != nil {
+		return hyperCost
+	}
+	return overrideCost
+}
+
+func (a *sessionAgent) hyperStepsCost(model Model, steps []StepResult) *float64 {
 	if model.ModelCfg.Provider != hyper.Name || len(steps) == 0 {
 		return nil
 	}
 	var cost float64
 	for _, step := range steps {
-		pricingModel := a.modelForStepCost(model, step.ProviderMetadata)
-		cost += usageCost(pricingModel.CatwalkCfg.Pricing, step.Usage)
+		pricingModel := a.modelForStepCost(model, step.Response.Info)
+		cost += usageCost(pricingModel.CatwalkCfg.Pricing, step.Response.Usage)
 	}
 	return &cost
 }
 
-// extractPrismSavings returns the hypercredit and dollar savings from
-// routing the turn through the Hyper Prism model router, as reported by
-// its savings trailers, or nil when not reported or malformed.
-func extractPrismSavings(metadata fantasy.ProviderMetadata) (hypercredits, dollars *float64) {
-	openaiMeta, ok := metadata[openai.Name]
-	if !ok {
-		return nil, nil
-	}
-	pm, ok := openaiMeta.(*openai.ProviderMetadata)
-	if !ok {
-		return nil, nil
-	}
-	return extraFieldFloat(pm, hyper.PrismHypercreditSavingsField), extraFieldFloat(pm, hyper.PrismDollarSavingsField)
-}
-
-func extraFieldFloat(pm *openai.ProviderMetadata, key string) *float64 {
-	var value string
-	if !pm.ExtraField(key, &value) {
-		return nil
-	}
-	parsed, err := strconv.ParseFloat(value, 64)
-	if err != nil {
-		slog.Warn("Could not parse Prism savings", "key", key, "value", value, "error", err)
-		return nil
-	}
-	return &parsed
-}
-
 func usageCost(pricing catwalk.Pricing, usage fantasy.Usage) float64 {
-	return pricing.CacheCreate/1e6*float64(usage.CacheCreationTokens) +
+	return pricing.CacheCreate/1e6*float64(usage.CacheWriteTokens) +
 		pricing.CacheHit/1e6*float64(usage.CacheReadTokens) +
-		pricing.Input/1e6*float64(usage.InputTokens) +
+		pricing.Input/1e6*float64(usage.FreshInputTokens()) +
 		pricing.Output/1e6*float64(usage.OutputTokens)
 }
 
@@ -3100,7 +3022,8 @@ func (a *sessionAgent) updateSessionUsage(model Model, session *session.Session,
 // leave CacheCreationTokens at zero, and the OpenAI-style providers already
 // subtract cached tokens from InputTokens, so nothing is counted twice.
 func contextTokens(usage fantasy.Usage) int64 {
-	return usage.InputTokens + usage.CacheReadTokens + usage.CacheCreationTokens
+	// v2's InputTokens includes cached tokens: all of it occupies the window.
+	return usage.InputTokens
 }
 
 func updateSessionTokenCounters(session *session.Session, usage fantasy.Usage) {
@@ -3275,7 +3198,7 @@ func (a *sessionAgent) QueuedPromptsList(sessionID string) []string {
 	return prompts
 }
 
-func (a *sessionAgent) SetTools(tools []fantasy.AgentTool) {
+func (a *sessionAgent) SetTools(tools []fantasyagent.Tool) {
 	a.tools.SetSlice(tools)
 }
 
@@ -3287,164 +3210,54 @@ func (a *sessionAgent) Model() Model {
 	return a.models().Large
 }
 
-// convertToToolResult converts a fantasy tool result to a message tool result.
-func (a *sessionAgent) convertToToolResult(result fantasy.ToolResultContent) message.ToolResult {
+// convertToToolResult converts a v2 tool result to a message tool result.
+func (a *sessionAgent) convertToToolResult(event toolResultEvent) message.ToolResult {
+	result := event.Result
 	baseResult := message.ToolResult{
-		ToolCallID: result.ToolCallID,
-		Name:       result.ToolName,
-		Metadata:   result.ClientMetadata,
+		ToolCallID: result.CallID,
+		Name:       result.Name,
+		IsError:    result.IsError || event.Err != nil,
 	}
-	var metadata struct {
-		Outcome message.ToolResultOutcome `json:"outcome"`
+	if meta, ok := event.Meta.(string); ok {
+		baseResult.Metadata = meta
+		var metadata struct {
+			Outcome message.ToolResultOutcome `json:"outcome"`
+		}
+		_ = json.Unmarshal([]byte(meta), &metadata)
+		baseResult.Outcome = metadata.Outcome
 	}
-	_ = json.Unmarshal([]byte(result.ClientMetadata), &metadata)
-	baseResult.Outcome = metadata.Outcome
-
-	switch result.Result.GetType() {
-	case fantasy.ToolResultContentTypeText:
-		if r, ok := fantasy.AsToolResultOutputType[fantasy.ToolResultOutputContentText](result.Result); ok {
-			baseResult.Content = r.Text
-		}
-	case fantasy.ToolResultContentTypeError:
-		if r, ok := fantasy.AsToolResultOutputType[fantasy.ToolResultOutputContentError](result.Result); ok {
-			baseResult.Content = r.Error.Error()
-			baseResult.IsError = true
-		}
-	case fantasy.ToolResultContentTypeMedia:
-		if r, ok := fantasy.AsToolResultOutputType[fantasy.ToolResultOutputContentMedia](result.Result); ok {
-			switch {
-			case r.Data == "":
-				slog.Warn("Tool returned media with no data, storing a note instead",
-					"tool", result.ToolName, "tool_call_id", result.ToolCallID)
-				baseResult.Content = emptyMediaText(r.Text)
-			case !stringext.IsValidBase64(r.Data):
-				slog.Warn(
-					"Tool returned media with invalid base64 data, discarding image",
-					"tool", result.ToolName,
-					"tool_call_id", result.ToolCallID,
-				)
-				baseResult.Content = "Tool returned image data with invalid encoding"
-				baseResult.IsError = true
-			default:
-				content := r.Text
-				if content == "" {
-					content = fmt.Sprintf("Loaded %s content", r.MediaType)
-				}
-				baseResult.Content = content
-				baseResult.Data = r.Data
-				baseResult.MIMEType = r.MediaType
-			}
-		}
-	}
-
-	return baseResult
-}
-
-// workaroundProviderMediaLimitations converts media content in tool results to
-// user messages for providers that don't natively support images in tool results.
-//
-// Problem: OpenAI, Google, OpenRouter, and other OpenAI-compatible providers
-// don't support sending images/media in tool result messages - they only accept
-// text in tool results. However, they DO support images in user messages.
-//
-// If we send media in tool results to these providers, the API returns an error.
-//
-// Solution: For these providers, we:
-//  1. Replace the media in the tool result with a text placeholder
-//  2. Inject a user message immediately after with the image as a file attachment
-//  3. This maintains the tool execution flow while working around API limitations
-//
-// Anthropic and Bedrock support images natively in tool results, so we skip
-// this workaround for them.
-//
-// Example transformation:
-//
-//	BEFORE: [tool result: image data]
-//	AFTER:  [tool result: "Image loaded - see attached"], [user: image attachment]
-func (a *sessionAgent) workaroundProviderMediaLimitations(messages []fantasy.Message, largeModel Model) []fantasy.Message {
-	providerSupportsMedia := largeModel.ModelCfg.Provider == string(catwalk.InferenceProviderAnthropic) ||
-		largeModel.ModelCfg.Provider == string(catwalk.InferenceProviderBedrock) ||
-		largeModel.ModelCfg.Provider == string(catwalk.InferenceProviderBedrockEurope)
-
-	if providerSupportsMedia {
-		return messages
-	}
-
-	supportsImages := largeModel.CatwalkCfg.Capabilities.Vision
-
-	convertedMessages := make([]fantasy.Message, 0, len(messages))
-
-	for _, msg := range messages {
-		if msg.Role != fantasy.MessageRoleTool {
-			convertedMessages = append(convertedMessages, msg)
-			continue
-		}
-
-		textParts := make([]fantasy.MessagePart, 0, len(msg.Content))
-		var mediaFiles []fantasy.FilePart
-
-		for _, part := range msg.Content {
-			toolResult, ok := fantasy.AsMessagePart[fantasy.ToolResultPart](part)
-			if !ok {
-				textParts = append(textParts, part)
+	var texts []string
+	for _, part := range result.Parts {
+		switch part.Kind {
+		case fantasy.PartText:
+			texts = append(texts, part.Text)
+		case fantasy.PartFile:
+			if part.File == nil {
 				continue
 			}
-
-			if media, ok := fantasy.AsToolResultOutputType[fantasy.ToolResultOutputContentMedia](toolResult.Output); ok {
-				if !supportsImages {
-					// Model cannot process images. Replace with a text
-					// placeholder and skip creating a synthetic user
-					// message with FilePart, which would brick the
-					// session on text-only models.
-					textParts = append(textParts, fantasy.ToolResultPart{
-						ToolCallID: toolResult.ToolCallID,
-						Output: fantasy.ToolResultOutputContentText{
-							Text: "[Image/media content not supported by this model]",
-						},
-						ProviderOptions: toolResult.ProviderOptions,
-					})
-					continue
+			switch {
+			case len(part.File.Data) == 0:
+				slog.Warn("Tool returned media with no data, storing a note instead",
+					"tool", result.Name, "tool_call_id", result.CallID)
+				baseResult.Content = emptyMediaText(strings.Join(texts, "\n"))
+			default:
+				content := strings.Join(texts, "\n")
+				if content == "" {
+					content = fmt.Sprintf("Loaded %s content", part.File.MediaType)
 				}
-
-				decoded, err := base64.StdEncoding.DecodeString(media.Data)
-				if err != nil {
-					slog.Warn("Failed to decode media data", "error", err)
-					textParts = append(textParts, part)
-					continue
-				}
-
-				mediaFiles = append(mediaFiles, fantasy.FilePart{
-					Data:      decoded,
-					MediaType: media.MediaType,
-					Filename:  fmt.Sprintf("tool-result-%s", toolResult.ToolCallID),
-				})
-
-				textParts = append(textParts, fantasy.ToolResultPart{
-					ToolCallID: toolResult.ToolCallID,
-					Output: fantasy.ToolResultOutputContentText{
-						Text: "[Image/media content loaded - see attached file]",
-					},
-					ProviderOptions: toolResult.ProviderOptions,
-				})
-			} else {
-				textParts = append(textParts, part)
+				baseResult.Content = content
+				baseResult.Data = base64.StdEncoding.EncodeToString(part.File.Data)
+				baseResult.MIMEType = part.File.MediaType
 			}
 		}
-
-		convertedMessages = append(convertedMessages, fantasy.Message{
-			Role:    fantasy.MessageRoleTool,
-			Content: textParts,
-		})
-
-		if len(mediaFiles) > 0 {
-			convertedMessages = append(convertedMessages, fantasy.NewUserMessage(
-				"Here is the media content from the tool result:",
-				mediaFiles...,
-			))
-		}
 	}
-
-	return convertedMessages
+	if baseResult.Data == "" && baseResult.Content == "" {
+		baseResult.Content = strings.Join(texts, "\n")
+	}
+	if baseResult.IsError && baseResult.Content == "" && event.Err != nil {
+		baseResult.Content = event.Err.Error()
+	}
+	return baseResult
 }
 
 // buildSummaryPrompt constructs the prompt text for session summarization.
@@ -3496,23 +3309,6 @@ func buildSummaryPrompt(todos []session.Todo, instructions, previousCheckpoint, 
 	return sb.String()
 }
 
-func providerRetryLogFields(err *fantasy.ProviderError, delay time.Duration) []any {
-	fields := []any{
-		"retry_delay", delay.String(),
-	}
-	if err == nil {
-		return fields
-	}
-	fields = append(fields, "status_code", err.StatusCode)
-	if err.Title != "" {
-		fields = append(fields, "title", err.Title)
-	}
-	if err.Message != "" {
-		fields = append(fields, "message", err.Message)
-	}
-	return fields
-}
-
 // sanitizeToolInput validates tool call JSON from the provider.
 // Malformed input is replaced with an empty object to prevent
 // stuck conversations from truncated or malformed model output.
@@ -3532,25 +3328,29 @@ func sanitizeToolInput(toolName, toolCallID, input string) (string, bool) {
 
 // storeReasoningMetadata saves the provider data a finished reasoning block
 // needs to be replayed on later requests.
-func storeReasoningMetadata(msg *message.Message, reasoning fantasy.ReasoningContent) {
-	if anthropicData, ok := reasoning.ProviderMetadata[anthropic.Name]; ok {
-		if meta, ok := anthropicData.(*anthropic.ReasoningOptionMetadata); ok {
-			if meta.Signature != "" {
-				msg.AppendReasoningSignature(meta.Signature)
-			}
-			if meta.RedactedData != "" {
-				msg.AppendRedactedReasoning(meta.RedactedData)
-			}
+func storeReasoningMetadata(msg *message.Message, reasoning fantasy.Reasoning) {
+	switch {
+	case len(reasoning.Signature) > 0:
+		api, _, _ := strings.Cut(reasoning.Producer, ":")
+		if api == "generatecontent" {
+			// Gemini thought signatures are replayed as base64 text in the
+			// stored message.
+			msg.AppendThoughtSignature(base64.StdEncoding.EncodeToString(reasoning.Signature), "")
+		} else {
+			msg.AppendReasoningSignature(string(reasoning.Signature))
 		}
-	}
-	if googleData, ok := reasoning.ProviderMetadata[google.Name]; ok {
-		if meta, ok := googleData.(*google.ReasoningMetadata); ok {
-			msg.AppendThoughtSignature(meta.Signature, meta.ToolID)
+	case len(reasoning.Encrypted) > 0:
+		api, _, _ := strings.Cut(reasoning.Producer, ":")
+		if api == "responses" {
+			encrypted := string(reasoning.Encrypted)
+			msg.SetReasoningResponsesData(&message.ResponsesReasoningData{
+				ItemID:           reasoning.ID,
+				EncryptedContent: &encrypted,
+			})
+		} else {
+			msg.AppendRedactedReasoning(string(reasoning.Encrypted))
 		}
-	}
-	if openaiData, ok := reasoning.ProviderMetadata[openai.Name]; ok {
-		if meta, ok := openaiData.(*openai.ResponsesReasoningMetadata); ok {
-			msg.SetReasoningResponsesData(meta)
-		}
+	case reasoning.ID != "":
+		msg.SetReasoningResponsesData(&message.ResponsesReasoningData{ItemID: reasoning.ID})
 	}
 }

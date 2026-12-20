@@ -7,8 +7,6 @@ import (
 	"testing"
 	"time"
 
-	"charm.land/fantasy"
-
 	"github.com/charmbracelet/crush/internal/agent/tools"
 	"github.com/charmbracelet/crush/internal/config"
 	"github.com/charmbracelet/crush/internal/csync"
@@ -36,7 +34,7 @@ func TestRunSubAgentMaybeBackground_Headless(t *testing.T) {
 	parent, err := env.sessions.Create(t.Context(), "Parent")
 	require.NoError(t, err)
 
-	agent := newMockAgent(providerID, 4096, func(context.Context, SessionAgentCall) (*fantasy.AgentResult, error) {
+	agent := newMockAgent(providerID, 4096, func(context.Context, SessionAgentCall) (*RunResult, error) {
 		return agentResultWithText("blocking answer"), nil
 	})
 
@@ -49,7 +47,7 @@ func TestRunSubAgentMaybeBackground_Headless(t *testing.T) {
 		SessionTitle:   "Test",
 	})
 	require.NoError(t, err)
-	assert.Equal(t, "blocking answer", resp.Content)
+	assert.Equal(t, "blocking answer", resultText(resp))
 	assert.Equal(t, 0, coord.dispatched.Len())
 }
 
@@ -66,7 +64,7 @@ func TestRunSubAgentMaybeBackground_Foreground(t *testing.T) {
 	parent, err := env.sessions.Create(t.Context(), "Parent")
 	require.NoError(t, err)
 
-	agent := newMockAgent(providerID, 4096, func(context.Context, SessionAgentCall) (*fantasy.AgentResult, error) {
+	agent := newMockAgent(providerID, 4096, func(context.Context, SessionAgentCall) (*RunResult, error) {
 		return agentResultWithText("fast answer"), nil
 	})
 
@@ -79,8 +77,8 @@ func TestRunSubAgentMaybeBackground_Foreground(t *testing.T) {
 		SessionTitle:   "Test",
 	})
 	require.NoError(t, err)
-	assert.Equal(t, "fast answer", resp.Content)
-	assert.False(t, resp.IsError)
+	assert.Equal(t, "fast answer", resultText(resp))
+	assert.NoError(t, err)
 	assert.Equal(t, 0, coord.dispatched.Len(), "a fast call must not linger in the registry")
 }
 
@@ -100,7 +98,7 @@ func TestRunSubAgentMaybeBackground_Background(t *testing.T) {
 
 	// The subagent runs until its detached context is cancelled, which is
 	// how it outruns the threshold and, later, how stop unwinds it.
-	agent := newMockAgent(providerID, 4096, func(ctx context.Context, _ SessionAgentCall) (*fantasy.AgentResult, error) {
+	agent := newMockAgent(providerID, 4096, func(ctx context.Context, _ SessionAgentCall) (*RunResult, error) {
 		<-ctx.Done()
 		return nil, ctx.Err()
 	})
@@ -114,10 +112,10 @@ func TestRunSubAgentMaybeBackground_Background(t *testing.T) {
 		SessionTitle:   "Test",
 	})
 	require.NoError(t, err)
-	assert.Contains(t, resp.Content, "background")
+	assert.Contains(t, resultText(resp), "background")
 
 	var meta AgentBackgroundMetadata
-	require.NoError(t, json.Unmarshal([]byte(resp.Metadata), &meta))
+	require.NoError(t, json.Unmarshal([]byte(resp.Meta.(string)), &meta))
 	assert.True(t, meta.Backgrounded)
 	label := meta.Label
 	assert.True(t, strings.HasSuffix(label, "-agent-999999"), label)
@@ -213,7 +211,7 @@ func TestRunSubAgentMaybeBackground_ParentCancelStopsSubAgent(t *testing.T) {
 
 	started := make(chan struct{})
 	stopped := make(chan struct{})
-	agent := newMockAgent(providerID, 4096, func(ctx context.Context, _ SessionAgentCall) (*fantasy.AgentResult, error) {
+	agent := newMockAgent(providerID, 4096, func(ctx context.Context, _ SessionAgentCall) (*RunResult, error) {
 		close(started)
 		<-ctx.Done()
 		close(stopped)

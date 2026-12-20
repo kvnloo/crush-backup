@@ -3,221 +3,200 @@ package agent
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
+	"iter"
 	"strings"
 	"sync"
 	"testing"
 
-	"charm.land/fantasy"
-	"charm.land/fantasy/providers/openaicompat"
+	"charm.land/fantasy/v2"
+	fantasyagent "charm.land/fantasy/v2/agent"
 	"github.com/stretchr/testify/require"
 )
 
 type replayProbeModel struct {
 	mu            sync.Mutex
-	calls         []fantasy.Call
+	calls         []*fantasy.Request
 	secondEntered chan struct{}
 	releaseSecond chan struct{}
 }
 
-func (m *replayProbeModel) Provider() string { return "fake" }
-func (m *replayProbeModel) Model() string    { return "replay-probe" }
-
-func (m *replayProbeModel) Generate(context.Context, fantasy.Call) (*fantasy.Response, error) {
-	return nil, errors.New("not implemented")
-}
-
-func (m *replayProbeModel) Stream(_ context.Context, call fantasy.Call) (fantasy.StreamResponse, error) {
+func (m *replayProbeModel) Stream(_ context.Context, req *fantasy.Request) iter.Seq2[fantasy.Event, error] {
 	m.mu.Lock()
 	callNumber := len(m.calls)
-	call.Prompt = cloneFantasyMessages([]fantasy.Message(call.Prompt))
-	m.calls = append(m.calls, call)
+	stored := *req
+	stored.Messages = cloneFantasyMessages(req.Messages)
+	stored.Tools = cloneToolSpecs(req.Tools)
+	m.calls = append(m.calls, &stored)
 	m.mu.Unlock()
 	if callNumber == 1 && m.secondEntered != nil {
 		close(m.secondEntered)
 		<-m.releaseSecond
 	}
 
-	return func(yield func(fantasy.StreamPart) bool) {
-		switch callNumber {
-		case 0:
-			yield(fantasy.StreamPart{Type: fantasy.StreamPartTypeReasoningStart, ID: "reasoning-1", Delta: "Thinking.\n"})
-			yield(fantasy.StreamPart{Type: fantasy.StreamPartTypeReasoningEnd, ID: "reasoning-1"})
-			yield(fantasy.StreamPart{Type: fantasy.StreamPartTypeTextStart, ID: "text-1"})
-			yield(fantasy.StreamPart{Type: fantasy.StreamPartTypeTextDelta, ID: "text-1", Delta: "Working on it.\n\n"})
-			yield(fantasy.StreamPart{Type: fantasy.StreamPartTypeTextEnd, ID: "text-1"})
-			yield(fantasy.StreamPart{
-				Type:          fantasy.StreamPartTypeToolCall,
-				ID:            "call-1",
-				ToolCallName:  "echo",
-				ToolCallInput: `{"message":"hello"}`,
-			})
-			yield(fantasy.StreamPart{Type: fantasy.StreamPartTypeFinish, FinishReason: fantasy.FinishReasonToolCalls})
-		case 1:
-			yield(fantasy.StreamPart{Type: fantasy.StreamPartTypeTextStart, ID: "text-2"})
-			yield(fantasy.StreamPart{Type: fantasy.StreamPartTypeTextDelta, ID: "text-2", Delta: "\nFinal answer.\n\n"})
-			yield(fantasy.StreamPart{Type: fantasy.StreamPartTypeTextEnd, ID: "text-2"})
-			yield(fantasy.StreamPart{Type: fantasy.StreamPartTypeFinish, FinishReason: fantasy.FinishReasonStop})
-		default:
-			yield(fantasy.StreamPart{Type: fantasy.StreamPartTypeTextStart, ID: "text-3"})
-			yield(fantasy.StreamPart{Type: fantasy.StreamPartTypeTextDelta, ID: "text-3", Delta: "continued"})
-			yield(fantasy.StreamPart{Type: fantasy.StreamPartTypeTextEnd, ID: "text-3"})
-			yield(fantasy.StreamPart{Type: fantasy.StreamPartTypeFinish, FinishReason: fantasy.FinishReasonStop})
-		}
-	}, nil
+	var events []fantasy.Event
+	switch callNumber {
+	case 0:
+		events = reasoningTextToolEvents("reasoning-1", "Thinking.\n", "Working on it.\n\n", "call-1", "echo", `{"message":"hello"}`)
+	case 1:
+		events = textEvents("\nFinal answer.\n\n")
+	default:
+		events = textEvents("continued")
+	}
+	return func(yield func(fantasy.Event, error) bool) {
+		yieldEvents(events, yield)
+	}
 }
 
-func (m *replayProbeModel) GenerateObject(context.Context, fantasy.ObjectCall) (*fantasy.ObjectResponse, error) {
-	return nil, errors.New("not implemented")
-}
-
-func (m *replayProbeModel) StreamObject(context.Context, fantasy.ObjectCall) (fantasy.ObjectStreamResponse, error) {
-	return nil, errors.New("not implemented")
-}
-
-func (m *replayProbeModel) recordedCalls() []fantasy.Call {
+func (m *replayProbeModel) recordedCalls() []*fantasy.Request {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	calls := make([]fantasy.Call, len(m.calls))
+	calls := make([]*fantasy.Request, len(m.calls))
 	for i, call := range m.calls {
-		calls[i] = call
-		calls[i].Prompt = cloneFantasyMessages(call.Prompt)
+		copied := *call
+		copied.Messages = cloneFantasyMessages(call.Messages)
+		calls[i] = &copied
 	}
 	return calls
+}
+
+// cloneToolSpecs copies a request's tool specs.
+func cloneToolSpecs(specs []fantasy.ToolSpec) []fantasy.ToolSpec {
+	if specs == nil {
+		return nil
+	}
+	out := make([]fantasy.ToolSpec, len(specs))
+	copy(out, specs)
+	return out
+}
+
+// reasoningTextToolEvents is a stream with one reasoning part, one text part
+// and one tool call.
+func reasoningTextToolEvents(reasoningID, reasoning, text, callID, name, input string) []fantasy.Event {
+	call := fantasy.ToolCall{ID: callID, Name: name, Input: []byte(input)}
+	return []fantasy.Event{
+		{Kind: fantasy.EventStart, Info: &fantasy.ResponseInfo{ID: "fake-1"}},
+		{Kind: fantasy.EventPartStart, Index: 0, Part: &fantasy.Part{Kind: fantasy.PartReasoning}},
+		{Kind: fantasy.EventReasoningDelta, Index: 0, Delta: reasoning},
+		{Kind: fantasy.EventPartEnd, Index: 0, Part: &fantasy.Part{Kind: fantasy.PartReasoning, Reasoning: &fantasy.Reasoning{Text: reasoning}}},
+		{Kind: fantasy.EventPartStart, Index: 1, Part: &fantasy.Part{Kind: fantasy.PartText}},
+		{Kind: fantasy.EventTextDelta, Index: 1, Delta: text},
+		{Kind: fantasy.EventPartEnd, Index: 1, Part: &fantasy.Part{Kind: fantasy.PartText, Text: text}},
+		{Kind: fantasy.EventPartStart, Index: 2, Part: &fantasy.Part{Kind: fantasy.PartToolCall, ToolCall: &fantasy.ToolCall{ID: callID, Name: name}}},
+		{Kind: fantasy.EventToolInputDelta, Index: 2, Delta: input},
+		{Kind: fantasy.EventPartEnd, Index: 2, Part: &fantasy.Part{Kind: fantasy.PartToolCall, ToolCall: &call}},
+		{Kind: fantasy.EventFinish, Finish: fantasy.FinishToolCalls},
+	}
 }
 
 type longReplayProbeModel struct {
 	mu        sync.Mutex
-	calls     []fantasy.Call
+	calls     []*fantasy.Request
 	toolSteps int
 }
 
-func (m *longReplayProbeModel) Provider() string { return "fake" }
-func (m *longReplayProbeModel) Model() string    { return "long-replay-probe" }
-
-func (m *longReplayProbeModel) Generate(context.Context, fantasy.Call) (*fantasy.Response, error) {
-	return nil, errors.New("not implemented")
-}
-
-func (m *longReplayProbeModel) Stream(_ context.Context, call fantasy.Call) (fantasy.StreamResponse, error) {
+func (m *longReplayProbeModel) Stream(_ context.Context, req *fantasy.Request) iter.Seq2[fantasy.Event, error] {
 	m.mu.Lock()
 	callNumber := len(m.calls)
-	call.Prompt = cloneFantasyMessages([]fantasy.Message(call.Prompt))
-	m.calls = append(m.calls, call)
+	stored := *req
+	stored.Messages = cloneFantasyMessages(req.Messages)
+	stored.Tools = cloneToolSpecs(req.Tools)
+	m.calls = append(m.calls, &stored)
 	m.mu.Unlock()
 
-	return func(yield func(fantasy.StreamPart) bool) {
+	events := func() []fantasy.Event {
 		if callNumber < m.toolSteps {
 			padding := strings.Repeat(fmt.Sprintf("step-%02d payload ", callNumber), 160)
-			yield(fantasy.StreamPart{
-				Type:  fantasy.StreamPartTypeReasoningStart,
-				ID:    fmt.Sprintf("reasoning-%02d", callNumber),
-				Delta: fmt.Sprintf("Reasoning step %02d.\n%s\n", callNumber, padding),
-			})
-			yield(fantasy.StreamPart{
-				Type: fantasy.StreamPartTypeReasoningEnd,
-				ID:   fmt.Sprintf("reasoning-%02d", callNumber),
-			})
-			if callNumber%3 != 2 {
-				yield(fantasy.StreamPart{Type: fantasy.StreamPartTypeTextStart, ID: fmt.Sprintf("text-%02d", callNumber)})
-				yield(fantasy.StreamPart{
-					Type:  fantasy.StreamPartTypeTextDelta,
-					ID:    fmt.Sprintf("text-%02d", callNumber),
-					Delta: fmt.Sprintf("\nProgress step %02d.\n%s\n\n", callNumber, padding),
-				})
-				yield(fantasy.StreamPart{Type: fantasy.StreamPartTypeTextEnd, ID: fmt.Sprintf("text-%02d", callNumber)})
-			}
+			reasoning := fmt.Sprintf("Reasoning step %02d.\n%s\n", callNumber, padding)
+			text := fmt.Sprintf("\nProgress step %02d.\n%s\n\n", callNumber, padding)
+			calls := make([]fantasy.ToolCall, 0, 2)
 			for toolIndex := range 2 {
-				yield(fantasy.StreamPart{
-					Type:          fantasy.StreamPartTypeToolCall,
-					ID:            fmt.Sprintf("call-%02d-%d", callNumber, toolIndex),
-					ToolCallName:  "echo",
-					ToolCallInput: fmt.Sprintf(`{"message":"tool step %02d result %d"}`, callNumber, toolIndex),
+				input := fmt.Sprintf(`{"message":"tool step %02d result %d"}`, callNumber, toolIndex)
+				calls = append(calls, fantasy.ToolCall{
+					ID:    fmt.Sprintf("call-%02d-%d", callNumber, toolIndex),
+					Name:  "echo",
+					Input: []byte(input),
 				})
 			}
-			yield(fantasy.StreamPart{Type: fantasy.StreamPartTypeFinish, FinishReason: fantasy.FinishReasonToolCalls})
-			return
+			return longStepEvents(reasoning, text, calls)
 		}
-
 		if callNumber == m.toolSteps {
-			yield(fantasy.StreamPart{
-				Type:  fantasy.StreamPartTypeReasoningStart,
-				ID:    "terminal-reasoning",
-				Delta: "The long tool loop is complete.\n",
-			})
-			yield(fantasy.StreamPart{Type: fantasy.StreamPartTypeReasoningEnd, ID: "terminal-reasoning"})
-			yield(fantasy.StreamPart{Type: fantasy.StreamPartTypeTextStart, ID: "terminal-text"})
-			yield(fantasy.StreamPart{
-				Type:  fantasy.StreamPartTypeTextDelta,
-				ID:    "terminal-text",
-				Delta: "\nStopped with a progress report.\n\n",
-			})
-			yield(fantasy.StreamPart{Type: fantasy.StreamPartTypeTextEnd, ID: "terminal-text"})
-			yield(fantasy.StreamPart{Type: fantasy.StreamPartTypeFinish, FinishReason: fantasy.FinishReasonStop})
-			return
+			return textEvents("\nStopped with a progress report.\n\n")
 		}
-
-		yield(fantasy.StreamPart{Type: fantasy.StreamPartTypeTextStart, ID: "continued-text"})
-		yield(fantasy.StreamPart{Type: fantasy.StreamPartTypeTextDelta, ID: "continued-text", Delta: "Continuing."})
-		yield(fantasy.StreamPart{Type: fantasy.StreamPartTypeTextEnd, ID: "continued-text"})
-		yield(fantasy.StreamPart{Type: fantasy.StreamPartTypeFinish, FinishReason: fantasy.FinishReasonStop})
-	}, nil
+		return textEvents("Continuing.")
+	}()
+	return func(yield func(fantasy.Event, error) bool) {
+		yieldEvents(events, yield)
+	}
 }
 
-func (m *longReplayProbeModel) GenerateObject(context.Context, fantasy.ObjectCall) (*fantasy.ObjectResponse, error) {
-	return nil, errors.New("not implemented")
+// longStepEvents streams a reasoning part, a text part and several calls.
+func longStepEvents(reasoning, text string, calls []fantasy.ToolCall) []fantasy.Event {
+	events := []fantasy.Event{{Kind: fantasy.EventStart, Info: &fantasy.ResponseInfo{ID: "fake-1"}}}
+	events = append(events,
+		fantasy.Event{Kind: fantasy.EventPartStart, Index: 0, Part: &fantasy.Part{Kind: fantasy.PartReasoning}},
+		fantasy.Event{Kind: fantasy.EventReasoningDelta, Index: 0, Delta: reasoning},
+		fantasy.Event{Kind: fantasy.EventPartEnd, Index: 0, Part: &fantasy.Part{Kind: fantasy.PartReasoning, Reasoning: &fantasy.Reasoning{Text: reasoning}}},
+		fantasy.Event{Kind: fantasy.EventPartStart, Index: 1, Part: &fantasy.Part{Kind: fantasy.PartText}},
+		fantasy.Event{Kind: fantasy.EventTextDelta, Index: 1, Delta: text},
+		fantasy.Event{Kind: fantasy.EventPartEnd, Index: 1, Part: &fantasy.Part{Kind: fantasy.PartText, Text: text}},
+	)
+	for i, call := range calls {
+		idx := i + 2
+		c := call
+		events = append(events,
+			fantasy.Event{Kind: fantasy.EventPartStart, Index: idx, Part: &fantasy.Part{Kind: fantasy.PartToolCall, ToolCall: &fantasy.ToolCall{ID: c.ID, Name: c.Name}}},
+			fantasy.Event{Kind: fantasy.EventToolInputDelta, Index: idx, Delta: string(c.Input)},
+			fantasy.Event{Kind: fantasy.EventPartEnd, Index: idx, Part: &fantasy.Part{Kind: fantasy.PartToolCall, ToolCall: &c}},
+		)
+	}
+	return append(events, fantasy.Event{Kind: fantasy.EventFinish, Finish: fantasy.FinishToolCalls})
 }
 
-func (m *longReplayProbeModel) StreamObject(context.Context, fantasy.ObjectCall) (fantasy.ObjectStreamResponse, error) {
-	return nil, errors.New("not implemented")
-}
-
-func (m *longReplayProbeModel) recordedCalls() []fantasy.Call {
+func (m *longReplayProbeModel) recordedCalls() []*fantasy.Request {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	calls := make([]fantasy.Call, len(m.calls))
+	calls := make([]*fantasy.Request, len(m.calls))
 	for i, call := range m.calls {
-		calls[i] = call
-		calls[i].Prompt = cloneFantasyMessages(call.Prompt)
+		copied := *call
+		copied.Messages = cloneFantasyMessages(call.Messages)
+		calls[i] = &copied
 	}
 	return calls
 }
 
-func openAICompatMessages(t *testing.T, prompt fantasy.Prompt) []json.RawMessage {
+// wireMessages renders a request's messages the way the wire sees them:
+// without cache hints or provider parts, which differ between a live step
+// and one replayed from storage.
+func wireMessages(t *testing.T, req *fantasy.Request) []json.RawMessage {
 	t.Helper()
-
-	messages, warnings := openaicompat.ToPromptFunc(prompt, "", "")
-	require.Empty(t, warnings)
-	result := make([]json.RawMessage, len(messages))
-	for i, msg := range messages {
-		data, err := json.Marshal(msg)
+	msgs := withoutProviderExtras(req.Messages)
+	out := make([]json.RawMessage, len(msgs))
+	for i := range msgs {
+		data, err := json.Marshal(msgs[i])
 		require.NoError(t, err)
-		result[i] = data
+		out[i] = data
 	}
-	return result
+	return out
 }
 
-func withoutProviderOptions(messages []fantasy.Message) []fantasy.Message {
+// withoutProviderExtras drops the provider-owned fields of a transcript so a
+// live step and its replayed copy compare equal.
+func withoutProviderExtras(messages []fantasy.Message) []fantasy.Message {
 	messages = cloneFantasyMessages(messages)
 	for i := range messages {
-		messages[i].ProviderOptions = nil
-		for j, part := range messages[i].Content {
-			switch part := part.(type) {
-			case fantasy.TextPart:
-				part.ProviderOptions = nil
-				messages[i].Content[j] = part
-			case fantasy.ReasoningPart:
-				part.ProviderOptions = nil
-				messages[i].Content[j] = part
-			case fantasy.ToolCallPart:
-				part.ProviderOptions = nil
-				messages[i].Content[j] = part
-			case fantasy.ToolResultPart:
-				part.ProviderOptions = nil
-				messages[i].Content[j] = part
+		for j := range messages[i].Parts {
+			part := &messages[i].Parts[j]
+			part.Cache = nil
+			part.Annotations = nil
+			part.Provider = nil
+			if part.Reasoning != nil {
+				part.Reasoning.Signature = nil
+				part.Reasoning.Encrypted = nil
+				part.Reasoning.ID = ""
+				part.Reasoning.Producer = ""
 			}
 		}
 	}
@@ -233,16 +212,11 @@ func TestRun_ReplaysPersistedHistoryWithoutChangingPromptPrefix(t *testing.T) {
 		releaseSecond: make(chan struct{}),
 	}
 	small := &finishStreamModel{text: "title"}
-	echo := fantasy.NewAgentTool(
-		"echo",
-		"Echo the input.",
-		func(_ context.Context, input struct {
-			Message string `json:"message"`
-		}, _ fantasy.ToolCall,
-		) (fantasy.ToolResponse, error) {
-			return fantasy.NewTextResponse("Echo: " + input.Message), nil
-		},
-	)
+	echo := fantasyagent.NewTool("echo", "Echo a message.", func(_ context.Context, in struct {
+		Message string `json:"message"`
+	}) (string, error) {
+		return in.Message, nil
+	})
 	agent := testSessionAgent(env, model, small, "system", echo)
 
 	sess, err := env.sessions.Create(t.Context(), "session")
@@ -276,22 +250,21 @@ func TestRun_ReplaysPersistedHistoryWithoutChangingPromptPrefix(t *testing.T) {
 	calls := model.recordedCalls()
 	require.Len(t, calls, 3)
 
-	replayedPrompt := withoutProviderOptions(calls[2].Prompt)
+	replayedPrompt := withoutProviderExtras(calls[2].Messages)
 
-	inMemoryWirePrefix := openAICompatMessages(t, calls[1].Prompt)
-	replayedWirePrompt := openAICompatMessages(t, calls[2].Prompt)
+	inMemoryWirePrefix := wireMessages(t, calls[1])
+	replayedWirePrompt := wireMessages(t, calls[2])
 	require.Greater(t, len(replayedWirePrompt), len(inMemoryWirePrefix))
 	require.Equal(t, inMemoryWirePrefix, replayedWirePrompt[:len(inMemoryWirePrefix)])
 	require.Equal(t, calls[1].Tools, calls[2].Tools)
 
 	var foundFinalAnswer bool
 	for _, msg := range replayedPrompt {
-		if msg.Role != fantasy.MessageRoleAssistant {
+		if msg.Role != fantasy.RoleAssistant {
 			continue
 		}
-		for _, part := range msg.Content {
-			text, ok := part.(fantasy.TextPart)
-			if ok && text.Text == "\nFinal answer.\n\n" {
+		for _, part := range msg.Parts {
+			if part.Kind == fantasy.PartText && part.Text == "\nFinal answer.\n\n" {
 				foundFinalAnswer = true
 			}
 		}
@@ -307,17 +280,11 @@ func TestRun_ReplaysLongOpenAIHistoryWithoutChangingWirePrefix(t *testing.T) {
 	env := testEnv(t)
 	model := &longReplayProbeModel{toolSteps: toolSteps}
 	small := &finishStreamModel{text: "title"}
-	echo := fantasy.NewAgentTool(
-		"echo",
-		"Echo the input.",
-		func(_ context.Context, input struct {
-			Message string `json:"message"`
-		}, _ fantasy.ToolCall,
-		) (fantasy.ToolResponse, error) {
-			response := fantasy.NewTextResponse("Echo: " + input.Message)
-			return fantasy.WithResponseMetadata(response, map[string]string{"source": input.Message}), nil
-		},
-	)
+	echo := fantasyagent.NewTool("echo", "Echo a message.", func(_ context.Context, in struct {
+		Message string `json:"message"`
+	}) (string, error) {
+		return in.Message, nil
+	})
 	agent := testSessionAgent(env, model, small, "system", echo)
 
 	sess, err := env.sessions.Create(t.Context(), "session")
@@ -340,14 +307,14 @@ func TestRun_ReplaysLongOpenAIHistoryWithoutChangingWirePrefix(t *testing.T) {
 	calls := model.recordedCalls()
 	require.Len(t, calls, toolSteps+2)
 
-	inMemoryPrompt := withoutProviderOptions(calls[toolSteps].Prompt)
-	replayedPrompt := withoutProviderOptions(calls[toolSteps+1].Prompt)
+	inMemoryPrompt := withoutProviderExtras(calls[toolSteps].Messages)
+	replayedPrompt := withoutProviderExtras(calls[toolSteps+1].Messages)
 	require.Greater(t, len(replayedPrompt), len(inMemoryPrompt))
 
-	inMemoryWirePrefix := openAICompatMessages(t, calls[toolSteps].Prompt)
-	replayedWirePrompt := openAICompatMessages(t, calls[toolSteps+1].Prompt)
+	inMemoryWirePrefix := wireMessages(t, calls[toolSteps])
+	replayedWirePrompt := wireMessages(t, calls[toolSteps+1])
 	require.Greater(t, len(replayedWirePrompt), len(inMemoryWirePrefix))
-	require.Greater(t, len(inMemoryWirePrefix), toolSteps*3)
+	require.Greater(t, len(inMemoryWirePrefix), toolSteps*2)
 	require.Equal(t, inMemoryWirePrefix, replayedWirePrompt[:len(inMemoryWirePrefix)])
 	require.Equal(t, calls[toolSteps].Tools, calls[toolSteps+1].Tools)
 

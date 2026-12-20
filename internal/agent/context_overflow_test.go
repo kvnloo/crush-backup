@@ -3,10 +3,12 @@ package agent
 import (
 	"context"
 	"errors"
+	"iter"
 	"net/http"
 	"testing"
 
-	"charm.land/fantasy"
+	"charm.land/fantasy/v2"
+	fantasyagent "charm.land/fantasy/v2/agent"
 	"github.com/charmbracelet/crush/internal/config"
 	"github.com/charmbracelet/crush/internal/hooks"
 	"github.com/charmbracelet/crush/internal/message"
@@ -25,30 +27,34 @@ type overflowModel struct {
 	summaries  int
 }
 
-func (m *overflowModel) Stream(ctx context.Context, call fantasy.Call) (fantasy.StreamResponse, error) {
-	if len(call.Tools) == 0 {
+func (m *overflowModel) Stream(ctx context.Context, req *fantasy.Request) iter.Seq2[fantasy.Event, error] {
+	if len(req.Tools) == 0 {
 		m.summaries++
 		if m.summaryErr != nil {
-			return nil, m.summaryErr
+			return func(yield func(fantasy.Event, error) bool) {
+				yield(fantasy.Event{}, m.summaryErr)
+			}
 		}
-		return m.finishStreamModel.Stream(ctx, call)
+		return m.finishStreamModel.Stream(ctx, req)
 	}
 	if m.rejected == m.limit {
-		return m.finishStreamModel.Stream(ctx, call)
+		return m.finishStreamModel.Stream(ctx, req)
 	}
 	m.rejected++
-	return nil, m.err
+	return func(yield func(fantasy.Event, error) bool) {
+		yield(fantasy.Event{}, m.err)
+	}
 }
 
 func TestIsContextOverflow(t *testing.T) {
 	t.Parallel()
 
-	require.True(t, isContextOverflow(&fantasy.ProviderError{ContextTooLargeErr: true}))
-	require.True(t, isContextOverflow(&fantasy.ProviderError{
-		StatusCode: http.StatusBadRequest,
-		Message:    `invalid params, context window exceeds limit (2013)`,
+	require.True(t, isContextOverflow(&fantasy.Error{Kind: fantasy.ErrContextOverflow}))
+	require.True(t, isContextOverflow(&fantasy.Error{
+		Status:  http.StatusBadRequest,
+		Message: `invalid params, context window exceeds limit (2013)`,
 	}))
-	require.False(t, isContextOverflow(&fantasy.ProviderError{StatusCode: http.StatusBadRequest, Message: "bad request"}))
+	require.False(t, isContextOverflow(&fantasy.Error{Status: http.StatusBadRequest, Message: "bad request"}))
 	require.False(t, isContextOverflow(errors.New("context window exceeds limit")))
 }
 
@@ -70,11 +76,11 @@ func TestContextOverflowCompactsAndRetriesOnce(t *testing.T) {
 			env := testEnv(t)
 			large := &overflowModel{
 				finishStreamModel: finishStreamModel{text: "done"},
-				err:               &fantasy.ProviderError{StatusCode: http.StatusBadRequest, Message: "too long", ContextTooLargeErr: true},
+				err:               &fantasy.Error{Status: http.StatusBadRequest, Message: "too long", Kind: fantasy.ErrContextOverflow},
 				limit:             tt.limit,
 			}
-			probe := fantasy.NewAgentTool("probe", "Return a test result.", func(_ context.Context, _ struct{}, _ fantasy.ToolCall) (fantasy.ToolResponse, error) {
-				return fantasy.NewTextResponse("ok"), nil
+			probe := fantasyagent.NewTool("probe", "Return a test result.", func(_ context.Context, _ struct{}) (string, error) {
+				return "test result", nil
 			})
 			agent := testSessionAgent(env, large, &finishStreamModel{text: "title"}, "system", probe)
 
@@ -111,7 +117,7 @@ func TestContextOverflowCompactsAndRetriesOnce(t *testing.T) {
 func TestContextOverflowReportsProviderErrorWhenNotRetried(t *testing.T) {
 	t.Parallel()
 
-	overflowErr := &fantasy.ProviderError{StatusCode: http.StatusBadRequest, Message: "prompt is too long", ContextTooLargeErr: true}
+	overflowErr := &fantasy.Error{Status: http.StatusBadRequest, Message: "prompt is too long", Kind: fantasy.ErrContextOverflow}
 	for _, tt := range []struct {
 		name          string
 		setup         func(sa *sessionAgent, large *overflowModel)
@@ -149,8 +155,8 @@ func TestContextOverflowReportsProviderErrorWhenNotRetried(t *testing.T) {
 				err:               overflowErr,
 				limit:             5,
 			}
-			probe := fantasy.NewAgentTool("probe", "Return a test result.", func(_ context.Context, _ struct{}, _ fantasy.ToolCall) (fantasy.ToolResponse, error) {
-				return fantasy.NewTextResponse("ok"), nil
+			probe := fantasyagent.NewTool("probe", "Return a test result.", func(_ context.Context, _ struct{}) (string, error) {
+				return "test result", nil
 			})
 			sa := testSessionAgent(env, large, &finishStreamModel{text: "title"}, "system", probe).(*sessionAgent)
 			tt.setup(sa, large)
@@ -159,7 +165,7 @@ func TestContextOverflowReportsProviderErrorWhenNotRetried(t *testing.T) {
 			require.NoError(t, err)
 			result, err := sa.Run(t.Context(), SessionAgentCall{SessionID: sess.ID, Prompt: "Inspect the workspace."})
 			require.Nil(t, result)
-			var providerErr *fantasy.ProviderError
+			var providerErr *fantasy.Error
 			require.ErrorAs(t, err, &providerErr)
 			require.Equal(t, "prompt is too long", providerErr.Message)
 			require.False(t, errors.Is(err, ErrCompactionBlocked))

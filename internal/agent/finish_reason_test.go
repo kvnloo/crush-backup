@@ -2,10 +2,11 @@ package agent
 
 import (
 	"context"
+	"iter"
 	"sync/atomic"
 	"testing"
 
-	"charm.land/fantasy"
+	"charm.land/fantasy/v2"
 	"github.com/charmbracelet/crush/internal/message"
 	"github.com/stretchr/testify/require"
 )
@@ -19,22 +20,12 @@ type finishReasonModel struct {
 	streams atomic.Int32
 }
 
-func (m *finishReasonModel) Stream(context.Context, fantasy.Call) (fantasy.StreamResponse, error) {
+func (m *finishReasonModel) Stream(context.Context, *fantasy.Request) iter.Seq2[fantasy.Event, error] {
 	m.streams.Add(1)
-	text := m.text
-	reason := m.reason
-	return func(yield func(fantasy.StreamPart) bool) {
-		if !yield(fantasy.StreamPart{Type: fantasy.StreamPartTypeTextStart, ID: "1"}) {
-			return
-		}
-		if !yield(fantasy.StreamPart{Type: fantasy.StreamPartTypeTextDelta, ID: "1", Delta: text}) {
-			return
-		}
-		if !yield(fantasy.StreamPart{Type: fantasy.StreamPartTypeTextEnd, ID: "1"}) {
-			return
-		}
-		yield(fantasy.StreamPart{Type: fantasy.StreamPartTypeFinish, FinishReason: reason})
-	}, nil
+	events := finishEvents(m.text, m.reason)
+	return func(yield func(fantasy.Event, error) bool) {
+		yieldEvents(events, yield)
+	}
 }
 
 // TestSummarizeRecordsTruncatedSummary covers the compaction path:
@@ -44,7 +35,7 @@ func (m *finishReasonModel) Stream(context.Context, fantasy.Call) (fantasy.Strea
 func TestSummarizeRecordsTruncatedSummary(t *testing.T) {
 	t.Parallel()
 	env := testEnv(t)
-	large := &finishReasonModel{finishStreamModel: finishStreamModel{text: "a summary that stops"}, reason: fantasy.FinishReasonLength}
+	large := &finishReasonModel{finishStreamModel: finishStreamModel{text: "a summary that stops"}, reason: fantasy.FinishLength}
 	small := &finishStreamModel{text: "title"}
 	sa := testSessionAgent(env, large, small, "system").(*sessionAgent)
 
@@ -52,7 +43,7 @@ func TestSummarizeRecordsTruncatedSummary(t *testing.T) {
 	require.NoError(t, err)
 	_, err = sa.Run(t.Context(), SessionAgentCall{SessionID: sess.ID, Prompt: "hi"})
 	require.NoError(t, err)
-	require.NoError(t, sa.Summarize(t.Context(), sess.ID, sa.Model(), "", nil, nil))
+	require.NoError(t, sa.Summarize(t.Context(), sess.ID, sa.Model(), "", ProviderOptions{}, nil))
 
 	msgs, err := env.messages.List(t.Context(), sess.ID)
 	require.NoError(t, err)
@@ -67,11 +58,11 @@ func TestSummarizeRecordsTruncatedSummary(t *testing.T) {
 		"a truncated summary says so instead of pretending the turn ended")
 }
 
-// TestFinishReasonMapping locks in the OnStepFinish mapping: the
-// upstream finish reason must land on the assistant message, abnormal
-// finishes must not be retried, and provider-side early stops (error /
-// other) must surface as an error finish with banner copy rather than
-// a turn that looks like it completed normally.
+// TestFinishReasonMapping locks in the step-finish mapping: the upstream
+// finish reason must land on the assistant message, abnormal finishes must
+// not be retried, and provider-side early stops must surface as an error
+// finish with banner copy rather than a turn that looks like it completed
+// normally.
 func TestFinishReasonMapping(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
@@ -80,10 +71,9 @@ func TestFinishReasonMapping(t *testing.T) {
 		want        message.FinishReason
 		wantMessage bool
 	}{
-		{"length maps to max_tokens", fantasy.FinishReasonLength, message.FinishReasonMaxTokens, false},
-		{"error maps to error", fantasy.FinishReasonError, message.FinishReasonError, true},
-		{"other maps to error", fantasy.FinishReasonOther, message.FinishReasonError, true},
-		{"stop maps to end_turn", fantasy.FinishReasonStop, message.FinishReasonEndTurn, false},
+		{"length maps to max_tokens", fantasy.FinishLength, message.FinishReasonMaxTokens, false},
+		{"unknown maps to error", fantasy.FinishUnknown, message.FinishReasonError, true},
+		{"stop maps to end_turn", fantasy.FinishStop, message.FinishReasonEndTurn, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()

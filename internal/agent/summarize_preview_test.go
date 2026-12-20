@@ -5,7 +5,6 @@ import (
 	"strings"
 	"testing"
 
-	"charm.land/fantasy"
 	"github.com/charmbracelet/crush/internal/compaction"
 	"github.com/charmbracelet/crush/internal/hooks"
 	"github.com/stretchr/testify/require"
@@ -24,7 +23,7 @@ func TestSummarizePreviewLeavesTheSessionAlone(t *testing.T) {
 	require.NoError(t, err)
 	seedSizedTurns(t, env, sess.ID, 8, 5_000)
 
-	preview, err := sa.SummarizePreview(ctx, sess.ID, sa.Model(), "", fantasy.ProviderOptions{}, nil)
+	preview, err := sa.SummarizePreview(ctx, sess.ID, sa.Model(), "", ProviderOptions{}, nil)
 	require.NoError(t, err)
 	require.NotEmpty(t, preview.CheckpointID)
 	require.Contains(t, preview.Text, "the previewed checkpoint")
@@ -70,7 +69,7 @@ func TestDiscardSummarizeChangesNothing(t *testing.T) {
 	require.NoError(t, err)
 	seedSizedTurns(t, env, sess.ID, 6, 5_000)
 
-	preview, err := sa.SummarizePreview(ctx, sess.ID, sa.Model(), "", fantasy.ProviderOptions{}, nil)
+	preview, err := sa.SummarizePreview(ctx, sess.ID, sa.Model(), "", ProviderOptions{}, nil)
 	require.NoError(t, err)
 	require.NoError(t, sa.DiscardSummarize(ctx, sess.ID, preview.CheckpointID))
 
@@ -98,7 +97,7 @@ func TestDiscardSummarizeRefusesAnAcceptedCheckpoint(t *testing.T) {
 	require.NoError(t, err)
 	seedSizedTurns(t, env, sess.ID, 6, 5_000)
 
-	preview, err := sa.SummarizePreview(ctx, sess.ID, sa.Model(), "", fantasy.ProviderOptions{}, nil)
+	preview, err := sa.SummarizePreview(ctx, sess.ID, sa.Model(), "", ProviderOptions{}, nil)
 	require.NoError(t, err)
 	require.NoError(t, sa.ConfirmSummarize(ctx, sess.ID, preview))
 	require.ErrorContains(t, sa.DiscardSummarize(ctx, sess.ID, preview.CheckpointID), "already in use")
@@ -134,7 +133,7 @@ func TestAbandonedPreviewIsCleanedUpOnNextTurnAndShutdown(t *testing.T) {
 	require.NoError(t, err)
 	seedSizedTurns(t, env, sess.ID, 6, 5_000)
 
-	preview, err := sa.SummarizePreview(ctx, sess.ID, sa.Model(), "", fantasy.ProviderOptions{}, nil)
+	preview, err := sa.SummarizePreview(ctx, sess.ID, sa.Model(), "", ProviderOptions{}, nil)
 	require.NoError(t, err)
 
 	// Continuing to chat without answering discards the staged preview and
@@ -146,7 +145,7 @@ func TestAbandonedPreviewIsCleanedUpOnNextTurnAndShutdown(t *testing.T) {
 	require.NotContains(t, model.calls[len(model.calls)-1], "stray preview text")
 
 	// Shutting down while a preview is staged cleans it up too.
-	preview2, err := sa.SummarizePreview(ctx, sess.ID, sa.Model(), "", fantasy.ProviderOptions{}, nil)
+	preview2, err := sa.SummarizePreview(ctx, sess.ID, sa.Model(), "", ProviderOptions{}, nil)
 	require.NoError(t, err)
 	sa.CancelAll()
 	_, err = env.messages.Get(ctx, preview2.CheckpointID)
@@ -180,7 +179,7 @@ func TestConfirmSummarizeRunsPostCompactHookAndMemoryDecay(t *testing.T) {
 	beforeCount, err := env.ledger.Count(ctx, sess.ID)
 	require.NoError(t, err)
 
-	preview, err := sa.SummarizePreview(ctx, sess.ID, sa.Model(), "", fantasy.ProviderOptions{}, nil)
+	preview, err := sa.SummarizePreview(ctx, sess.ID, sa.Model(), "", ProviderOptions{}, nil)
 	require.NoError(t, err)
 	require.Equal(t, []string{"PreCompact manual"}, readHooks(),
 		"PostCompact must wait until the preview is accepted")

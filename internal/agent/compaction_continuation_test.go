@@ -4,9 +4,11 @@ import (
 	"cmp"
 	"context"
 	"fmt"
+	"iter"
 	"testing"
 
-	"charm.land/fantasy"
+	"charm.land/fantasy/v2"
+	fantasyagent "charm.land/fantasy/v2/agent"
 	"github.com/charmbracelet/crush/internal/message"
 	"github.com/stretchr/testify/require"
 )
@@ -21,27 +23,21 @@ type repeatedCompactionModel struct {
 	inputTokens int64
 }
 
-func (m *repeatedCompactionModel) Stream(ctx context.Context, call fantasy.Call) (fantasy.StreamResponse, error) {
-	if len(call.Tools) == 0 || m.overflows == m.limit {
-		return m.finishStreamModel.Stream(ctx, call)
+func (m *repeatedCompactionModel) Stream(ctx context.Context, req *fantasy.Request) iter.Seq2[fantasy.Event, error] {
+	if len(req.Tools) == 0 || m.overflows == m.limit {
+		return m.finishStreamModel.Stream(ctx, req)
 	}
 	m.overflows++
 	id := fmt.Sprintf("call-%d", m.overflows)
-	return func(yield func(fantasy.StreamPart) bool) {
-		if !yield(fantasy.StreamPart{
-			Type:          fantasy.StreamPartTypeToolCall,
-			ID:            id,
-			ToolCallName:  "probe",
-			ToolCallInput: "{}",
-		}) {
-			return
-		}
-		yield(fantasy.StreamPart{
-			Type:         fantasy.StreamPartTypeFinish,
-			FinishReason: fantasy.FinishReasonToolCalls,
-			Usage:        fantasy.Usage{InputTokens: cmp.Or(m.inputTokens, 190_000), OutputTokens: 1},
-		})
-	}, nil
+	events := toolCallEvents(id, "probe", "{}")
+	usage := fantasy.Usage{InputTokens: cmp.Or(m.inputTokens, 190_000), OutputTokens: 1}
+	events = append(events[:len(events)-1],
+		fantasy.Event{Kind: fantasy.EventUsage, Usage: &usage},
+		fantasy.Event{Kind: fantasy.EventFinish, Finish: fantasy.FinishToolCalls},
+	)
+	return func(yield func(fantasy.Event, error) bool) {
+		yieldEvents(events, yield)
+	}
 }
 
 func TestAutoCompactionContinuationKeepsOriginalPrompt(t *testing.T) {
@@ -50,8 +46,8 @@ func TestAutoCompactionContinuationKeepsOriginalPrompt(t *testing.T) {
 	env := testEnv(t)
 	large := &repeatedCompactionModel{finishStreamModel: finishStreamModel{text: "done"}, limit: 2}
 	small := &finishStreamModel{text: "title"}
-	probe := fantasy.NewAgentTool("probe", "Return a test result.", func(_ context.Context, _ struct{}, _ fantasy.ToolCall) (fantasy.ToolResponse, error) {
-		return fantasy.NewTextResponse("ok"), nil
+	probe := fantasyagent.NewTool("probe", "Return a test result.", func(_ context.Context, _ struct{}) (string, error) {
+		return "test result", nil
 	})
 	agent := testSessionAgent(env, large, small, "system", probe)
 
@@ -88,8 +84,8 @@ func TestAutoSummarizeThreshold(t *testing.T) {
 	}{{0, 0}, {40, 1}, {60, 0}} {
 		env := testEnv(t)
 		large := &repeatedCompactionModel{finishStreamModel: finishStreamModel{text: "done"}, limit: 1, inputTokens: 100_000}
-		probe := fantasy.NewAgentTool("probe", "Return a test result.", func(_ context.Context, _ struct{}, _ fantasy.ToolCall) (fantasy.ToolResponse, error) {
-			return fantasy.NewTextResponse("ok"), nil
+		probe := fantasyagent.NewTool("probe", "Return a test result.", func(_ context.Context, _ struct{}) (string, error) {
+			return "test result", nil
 		})
 		agent := testSessionAgent(env, large, &finishStreamModel{text: "title"}, "system", probe)
 		agent.(*sessionAgent).autoSummarizeThreshold = tt.threshold
@@ -119,8 +115,8 @@ func TestAutoCompactionStopsWhenContextTooSmall(t *testing.T) {
 
 	env := testEnv(t)
 	large := &repeatedCompactionModel{finishStreamModel: finishStreamModel{text: "done"}, limit: 100}
-	probe := fantasy.NewAgentTool("probe", "Return a test result.", func(_ context.Context, _ struct{}, _ fantasy.ToolCall) (fantasy.ToolResponse, error) {
-		return fantasy.NewTextResponse("ok"), nil
+	probe := fantasyagent.NewTool("probe", "Return a test result.", func(_ context.Context, _ struct{}) (string, error) {
+		return "test result", nil
 	})
 	agent := testSessionAgent(env, large, &finishStreamModel{text: "title"}, "system", probe)
 

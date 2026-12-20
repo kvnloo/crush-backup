@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"iter"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -12,7 +13,8 @@ import (
 	"testing"
 
 	"charm.land/catwalk/v3/pkg/catwalk"
-	"charm.land/fantasy"
+	"charm.land/fantasy/v2"
+	fantasyagent "charm.land/fantasy/v2/agent"
 	"github.com/charmbracelet/crush/internal/agent/tools"
 	"github.com/charmbracelet/crush/internal/agent/tools/mcp"
 	"github.com/charmbracelet/crush/internal/config"
@@ -30,35 +32,42 @@ type secretsProbeModel struct {
 	viewInput, bashInput string
 
 	mu    sync.Mutex
-	calls []fantasy.Call
+	calls []*fantasy.Request
 }
 
-func (m *secretsProbeModel) Stream(ctx context.Context, call fantasy.Call) (fantasy.StreamResponse, error) {
+func (m *secretsProbeModel) Stream(ctx context.Context, req *fantasy.Request) iter.Seq2[fantasy.Event, error] {
 	m.mu.Lock()
-	m.calls = append(m.calls, call)
+	stored := *req
+	stored.Messages = cloneFantasyMessages(req.Messages)
+	m.calls = append(m.calls, &stored)
 	first := len(m.calls) == 1
 	m.mu.Unlock()
 	if !first {
-		return m.finishStreamModel.Stream(ctx, call)
+		return m.finishStreamModel.Stream(ctx, req)
 	}
-	return func(yield func(fantasy.StreamPart) bool) {
-		for _, tc := range []struct{ id, name, input string }{
-			{"call-view", tools.ViewToolName, m.viewInput},
-			{"call-bash", tools.BashToolName, m.bashInput},
-		} {
-			if !yield(fantasy.StreamPart{Type: fantasy.StreamPartTypeToolCall, ID: tc.id, ToolCallName: tc.name, ToolCallInput: tc.input}) {
-				return
-			}
-		}
-		yield(fantasy.StreamPart{Type: fantasy.StreamPartTypeFinish, FinishReason: fantasy.FinishReasonToolCalls})
-	}, nil
+	events := []fantasy.Event{{Kind: fantasy.EventStart, Info: &fantasy.ResponseInfo{ID: "fake-1"}}}
+	for i, tc := range []struct{ id, name, input string }{
+		{"call-view", tools.ViewToolName, m.viewInput},
+		{"call-bash", tools.BashToolName, m.bashInput},
+	} {
+		call := fantasy.ToolCall{ID: tc.id, Name: tc.name, Input: []byte(tc.input)}
+		events = append(events,
+			fantasy.Event{Kind: fantasy.EventPartStart, Index: i, Part: &fantasy.Part{Kind: fantasy.PartToolCall, ToolCall: &fantasy.ToolCall{ID: tc.id, Name: tc.name}}},
+			fantasy.Event{Kind: fantasy.EventToolInputDelta, Index: i, Delta: tc.input},
+			fantasy.Event{Kind: fantasy.EventPartEnd, Index: i, Part: &fantasy.Part{Kind: fantasy.PartToolCall, ToolCall: &call}},
+		)
+	}
+	events = append(events, fantasy.Event{Kind: fantasy.EventFinish, Finish: fantasy.FinishToolCalls})
+	return func(yield func(fantasy.Event, error) bool) {
+		yieldEvents(events, yield)
+	}
 }
 
 // secretsRun is what one run of the e2e scenario saw: every request the
 // model received and the stored transcript.
 type secretsRun struct {
 	secrets []string
-	calls   []fantasy.Call
+	calls   []*fantasy.Request
 	stored  []message.Message
 }
 
@@ -102,7 +111,7 @@ func runSecretsScenario(t *testing.T, redactSecrets bool) secretsRun {
 		Sessions:     env.sessions,
 		Messages:     env.messages,
 		Cfg:          cfg,
-		Tools: []fantasy.AgentTool{
+		Tools: []fantasyagent.Tool{
 			tools.NewViewTool(nil, env.permissions, *env.filetracker, nil, env.workingDir, 0),
 			tools.NewBashTool(env.permissions, env.workingDir, t.TempDir(), &config.Attribution{}, "fake-model", 1, shell.CoreutilsMode(""), nil, tools.BackgroundJobs{}, nil, os.Environ, false),
 		},
@@ -130,9 +139,9 @@ func runSecretsScenario(t *testing.T, redactSecrets bool) secretsRun {
 }
 
 // requestText flattens everything a request carries to the model.
-func requestText(t *testing.T, call fantasy.Call) string {
+func requestText(t *testing.T, req *fantasy.Request) string {
 	t.Helper()
-	data, err := json.Marshal(call.Prompt)
+	data, err := json.Marshal(req.Messages)
 	require.NoError(t, err)
 	return string(data)
 }
@@ -141,15 +150,12 @@ func TestE2E_ToolResultsReachModelWithoutSecrets(t *testing.T) {
 	run := runSecretsScenario(t, true)
 
 	results := map[string]string{}
-	for _, msg := range run.calls[1].Prompt {
-		for _, part := range msg.Content {
-			tr, ok := part.(fantasy.ToolResultPart)
-			if !ok {
+	for _, msg := range run.calls[1].Messages {
+		for _, part := range msg.Parts {
+			if part.Kind != fantasy.PartToolResult || part.ToolResult == nil {
 				continue
 			}
-			text, ok := tr.Output.(fantasy.ToolResultOutputContentText)
-			require.True(t, ok, "tool %s returned %T", tr.ToolCallID, tr.Output)
-			results[tr.ToolCallID] = text.Text
+			results[part.ToolResult.CallID] = toolResultText(*part.ToolResult)
 		}
 	}
 	require.Len(t, results, 2)
@@ -206,12 +212,14 @@ type editThroughPlaceholderModel struct {
 	path string
 
 	mu    sync.Mutex
-	calls []fantasy.Call
+	calls []*fantasy.Request
 }
 
-func (m *editThroughPlaceholderModel) Stream(ctx context.Context, call fantasy.Call) (fantasy.StreamResponse, error) {
+func (m *editThroughPlaceholderModel) Stream(ctx context.Context, req *fantasy.Request) iter.Seq2[fantasy.Event, error] {
 	m.mu.Lock()
-	m.calls = append(m.calls, call)
+	stored := *req
+	stored.Messages = cloneFantasyMessages(req.Messages)
+	m.calls = append(m.calls, &stored)
 	step := len(m.calls)
 	m.mu.Unlock()
 
@@ -222,7 +230,7 @@ func (m *editThroughPlaceholderModel) Stream(ctx context.Context, call fantasy.C
 		name, input = tools.ViewToolName, string(data)
 	case 2:
 		var seen string
-		for _, line := range strings.Split(lastToolResult(call), "\n") {
+		for _, line := range strings.Split(lastToolResult(req), "\n") {
 			if _, rest, ok := strings.Cut(line, "|"); ok && strings.HasPrefix(rest, "GITHUB_TOKEN=") {
 				seen = rest
 			}
@@ -230,26 +238,21 @@ func (m *editThroughPlaceholderModel) Stream(ctx context.Context, call fantasy.C
 		data, _ := json.Marshal(map[string]string{"file_path": m.path, "old_string": seen, "new_string": "export " + seen})
 		name, input = tools.EditToolName, string(data)
 	default:
-		return m.finishStreamModel.Stream(ctx, call)
+		return m.finishStreamModel.Stream(ctx, req)
 	}
-	return func(yield func(fantasy.StreamPart) bool) {
-		if yield(fantasy.StreamPart{Type: fantasy.StreamPartTypeToolCall, ID: fmt.Sprintf("call-%d", step), ToolCallName: name, ToolCallInput: input}) {
-			yield(fantasy.StreamPart{Type: fantasy.StreamPartTypeFinish, FinishReason: fantasy.FinishReasonToolCalls})
-		}
-	}, nil
+	events := toolCallEvents(fmt.Sprintf("call-%d", step), name, input)
+	return func(yield func(fantasy.Event, error) bool) {
+		yieldEvents(events, yield)
+	}
 }
 
 // lastToolResult returns the text of the last tool result in call.
-func lastToolResult(call fantasy.Call) string {
+func lastToolResult(req *fantasy.Request) string {
 	var text string
-	for _, msg := range call.Prompt {
-		for _, part := range msg.Content {
-			if tr, ok := part.(fantasy.ToolResultPart); ok {
-				if out, ok := tr.Output.(fantasy.ToolResultOutputContentText); ok {
-					text = out.Text
-				} else if out, ok := tr.Output.(fantasy.ToolResultOutputContentError); ok {
-					text = out.Error.Error()
-				}
+	for _, msg := range req.Messages {
+		for _, part := range msg.Parts {
+			if part.Kind == fantasy.PartToolResult && part.ToolResult != nil {
+				text = toolResultText(*part.ToolResult)
 			}
 		}
 	}

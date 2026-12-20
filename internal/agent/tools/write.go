@@ -10,7 +10,8 @@ import (
 	"strings"
 	"time"
 
-	"charm.land/fantasy"
+	"charm.land/fantasy/v2"
+	fantasyagent "charm.land/fantasy/v2/agent"
 	"github.com/charmbracelet/crush/internal/diff"
 	"github.com/charmbracelet/crush/internal/filepathext"
 	"github.com/charmbracelet/crush/internal/filetracker"
@@ -50,19 +51,19 @@ func NewWriteTool(
 	files history.Service,
 	filetracker filetracker.Service,
 	workingDir string,
-) fantasy.AgentTool {
+) fantasyagent.Tool {
 	root := fsext.NewRoot(workingDir)
-	return fantasy.NewAgentTool(
+	return NewTool(
 		WriteToolName,
 		writeDescription,
-		func(ctx context.Context, params WriteParams, call fantasy.ToolCall) (fantasy.ToolResponse, error) {
+		func(ctx context.Context, params WriteParams, call fantasy.ToolCall) (fantasyagent.Result, error) {
 			if params.FilePath == "" {
-				return fantasy.NewTextErrorResponse("file_path is required"), nil
+				return ErrorResult("file_path is required")
 			}
 
 			sessionID := GetSessionFromContext(ctx)
 			if sessionID == "" {
-				return fantasy.ToolResponse{}, fmt.Errorf("session_id is required")
+				return fantasyagent.Result{}, fmt.Errorf("session_id is required")
 			}
 
 			filePath := filepathext.SmartJoin(workingDir, params.FilePath)
@@ -70,17 +71,17 @@ func NewWriteTool(
 			fileInfo, err := os.Stat(filePath)
 			if err == nil {
 				if fileInfo.IsDir() {
-					return fantasy.NewTextErrorResponse(fmt.Sprintf("Path is a directory, not a file: %s", filePath)), nil
+					return ErrorResult(fmt.Sprintf("Path is a directory, not a file: %s", filePath))
 				}
 
 				modTime := fileInfo.ModTime().Truncate(time.Second)
 				lastRead := filetracker.LastReadTime(ctx, sessionID, filePath)
 				if modTime.After(lastRead) {
-					return fantasy.NewTextErrorResponse(fmt.Sprintf("File %s has been modified since it was last read.\nLast modification: %s\nLast read: %s\n\nPlease read the file again before modifying it.",
-						filePath, modTime.Format(time.RFC3339), lastRead.Format(time.RFC3339))), nil
+					return ErrorResult(fmt.Sprintf("File %s has been modified since it was last read.\nLast modification: %s\nLast read: %s\n\nPlease read the file again before modifying it.",
+						filePath, modTime.Format(time.RFC3339), lastRead.Format(time.RFC3339)))
 				}
 			} else if !os.IsNotExist(err) {
-				return fantasy.NewTextErrorResponse(fmt.Sprintf("Failed to check file: %s", err)), nil
+				return ErrorResult(fmt.Sprintf("Failed to check file: %s", err))
 			}
 
 			oldContent := ""
@@ -91,13 +92,13 @@ func NewWriteTool(
 				}
 			}
 			if err := restoreSecrets(ctx, oldContent, &params.Content); err != nil {
-				return fantasy.NewTextErrorResponse(err.Error()), nil
+				return ErrorResult(err.Error())
 			}
 			if fileInfo != nil && oldContent == params.Content {
-				return fantasy.NewTextErrorResponse(fmt.Sprintf("File %s already contains the exact content. No changes made.", filePath)), nil
+				return ErrorResult(fmt.Sprintf("File %s already contains the exact content. No changes made.", filePath))
 			}
 			if err := redact.Exposes(ctx, oldContent, params.Content); err != nil {
-				return fantasy.NewTextErrorResponse(err.Error()), nil
+				return ErrorResult(err.Error())
 			}
 
 			diff, additions, removals := diff.GenerateDiff(
@@ -124,18 +125,18 @@ func NewWriteTool(
 				},
 			)
 			if err != nil {
-				return fantasy.ToolResponse{}, err
+				return fantasyagent.Result{}, err
 			}
 			if !p {
 				return NewPermissionDeniedResponse(WriteResponseMetadata{
 					Diff:      diff,
 					Additions: additions,
 					Removals:  removals,
-				}), nil
+				})
 			}
 
 			if err = writeFileWithParents(filePath, []byte(params.Content)); err != nil {
-				return fantasy.NewTextErrorResponse(fmt.Sprintf("Failed to write file: %s", err)), nil
+				return ErrorResult(fmt.Sprintf("Failed to write file: %s", err))
 			}
 
 			// Check if file exists in history
@@ -166,8 +167,8 @@ func NewWriteTool(
 			result := fmt.Sprintf("File successfully written: %s", filePath)
 			result = fmt.Sprintf("<result>\n%s\n</result>", result)
 			result += getDiagnostics(filePath, lspManager) + pending
-			return fantasy.WithResponseMetadata(
-				fantasy.NewTextResponse(result),
+			return WithMetadata(
+				TextResult(result),
 				WriteResponseMetadata{
 					Diff:      diff,
 					Additions: additions,

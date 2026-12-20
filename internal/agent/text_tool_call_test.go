@@ -2,11 +2,13 @@ package agent
 
 import (
 	"context"
+	"iter"
 	"strings"
 	"testing"
 	"time"
 
-	"charm.land/fantasy"
+	"charm.land/fantasy/v2"
+	fantasyagent "charm.land/fantasy/v2/agent"
 	"github.com/charmbracelet/crush/internal/message"
 	"github.com/stretchr/testify/require"
 )
@@ -46,13 +48,16 @@ type scriptedTextModel struct {
 	calls   int
 }
 
-func (m *scriptedTextModel) Stream(ctx context.Context, call fantasy.Call) (fantasy.StreamResponse, error) {
-	if len(call.Tools) == 0 {
-		return (&finishStreamModel{text: "title"}).Stream(ctx, call)
+func (m *scriptedTextModel) Stream(ctx context.Context, req *fantasy.Request) iter.Seq2[fantasy.Event, error] {
+	reply := "title"
+	if len(req.Tools) > 0 {
+		reply = m.replies[min(m.calls, len(m.replies)-1)]
+		m.calls++
 	}
-	m.text = m.replies[min(m.calls, len(m.replies)-1)]
-	m.calls++
-	return m.finishStreamModel.Stream(ctx, call)
+	events := textEvents(reply)
+	return func(yield func(fantasy.Event, error) bool) {
+		yieldEvents(events, yield)
+	}
 }
 
 // TestTextToolCallNudgesOnce verifies a reply that is only a tool call
@@ -60,8 +65,8 @@ func (m *scriptedTextModel) Stream(ctx context.Context, call fantasy.Call) (fant
 // model which keeps doing it is not nudged forever.
 func TestTextToolCallNudgesOnce(t *testing.T) {
 	t.Parallel()
-	view := fantasy.NewAgentTool("view", "Read a file.", func(_ context.Context, _ struct{}, _ fantasy.ToolCall) (fantasy.ToolResponse, error) {
-		return fantasy.NewTextResponse("ok"), nil
+	view := fantasyagent.NewTool("view", "Read a file.", func(_ context.Context, _ struct{}) (string, error) {
+		return "contents", nil
 	})
 	for _, tt := range []struct {
 		replies []string

@@ -2,13 +2,13 @@ package agent
 
 import (
 	"context"
-	"errors"
+	"iter"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
-	"charm.land/fantasy"
+	"charm.land/fantasy/v2"
 	"github.com/stretchr/testify/require"
 )
 
@@ -23,18 +23,8 @@ type concurrencyProbeModel struct {
 	release  chan struct{}
 }
 
-func (m *concurrencyProbeModel) Provider() string { return "fake" }
-func (m *concurrencyProbeModel) Model() string    { return "fake-model" }
-
-func (m *concurrencyProbeModel) Generate(context.Context, fantasy.Call) (*fantasy.Response, error) {
-	return &fantasy.Response{
-		Content:      fantasy.ResponseContent{fantasy.TextContent{Text: "done"}},
-		FinishReason: fantasy.FinishReasonStop,
-	}, nil
-}
-
-func (m *concurrencyProbeModel) Stream(context.Context, fantasy.Call) (fantasy.StreamResponse, error) {
-	return func(yield func(fantasy.StreamPart) bool) {
+func (m *concurrencyProbeModel) Stream(context.Context, *fantasy.Request) iter.Seq2[fantasy.Event, error] {
+	return func(yield func(fantasy.Event, error) bool) {
 		cur := m.inFlight.Add(1)
 		for {
 			mx := m.maxSeen.Load()
@@ -51,51 +41,8 @@ func (m *concurrencyProbeModel) Stream(context.Context, fantasy.Call) (fantasy.S
 		<-m.release
 		m.inFlight.Add(-1)
 
-		yield(fantasy.StreamPart{Type: fantasy.StreamPartTypeTextStart, ID: "1"})
-		yield(fantasy.StreamPart{Type: fantasy.StreamPartTypeTextDelta, ID: "1", Delta: "done"})
-		yield(fantasy.StreamPart{Type: fantasy.StreamPartTypeTextEnd, ID: "1"})
-		yield(fantasy.StreamPart{Type: fantasy.StreamPartTypeFinish, FinishReason: fantasy.FinishReasonStop})
-	}, nil
-}
-
-func (m *concurrencyProbeModel) GenerateObject(context.Context, fantasy.ObjectCall) (*fantasy.ObjectResponse, error) {
-	return nil, errors.New("not implemented")
-}
-
-func (m *concurrencyProbeModel) StreamObject(context.Context, fantasy.ObjectCall) (fantasy.ObjectStreamResponse, error) {
-	return nil, errors.New("not implemented")
-}
-
-// fastModel is a non-blocking model used as the small model in concurrency
-// tests. GenerateTitle runs on the small model; if it shares the probe model,
-// its Stream call races into inFlight/maxSeen and produces spurious failures.
-type fastModel struct{}
-
-func (fastModel) Provider() string { return "fake" }
-func (fastModel) Model() string    { return "fake-model" }
-
-func (fastModel) Generate(context.Context, fantasy.Call) (*fantasy.Response, error) {
-	return &fantasy.Response{
-		Content:      fantasy.ResponseContent{fantasy.TextContent{Text: "title"}},
-		FinishReason: fantasy.FinishReasonStop,
-	}, nil
-}
-
-func (fastModel) Stream(context.Context, fantasy.Call) (fantasy.StreamResponse, error) {
-	return func(yield func(fantasy.StreamPart) bool) {
-		yield(fantasy.StreamPart{Type: fantasy.StreamPartTypeTextStart, ID: "1"})
-		yield(fantasy.StreamPart{Type: fantasy.StreamPartTypeTextDelta, ID: "1", Delta: "title"})
-		yield(fantasy.StreamPart{Type: fantasy.StreamPartTypeTextEnd, ID: "1"})
-		yield(fantasy.StreamPart{Type: fantasy.StreamPartTypeFinish, FinishReason: fantasy.FinishReasonStop})
-	}, nil
-}
-
-func (fastModel) GenerateObject(context.Context, fantasy.ObjectCall) (*fantasy.ObjectResponse, error) {
-	return nil, errors.New("not implemented")
-}
-
-func (fastModel) StreamObject(context.Context, fantasy.ObjectCall) (fantasy.ObjectStreamResponse, error) {
-	return nil, errors.New("not implemented")
+		yieldEvents(textEvents("done"), yield)
+	}
 }
 
 // TestRun_ConcurrentInProcessDispatchStartsOneRun fires a burst of concurrent
