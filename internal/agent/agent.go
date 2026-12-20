@@ -238,6 +238,49 @@ func (m Model) modelID() string {
 	return m.ModelCfg.Model
 }
 
+// StepResult is one model call and the tool batch it requested. It mirrors
+// what fantasy v1's StepResult carried, in v2's event model.
+type StepResult struct {
+	Response fantasy.Response
+	// Messages are the assistant message of the step, followed by a tool
+	// message with the results of the calls that ran.
+	Messages []fantasy.Message
+	// ToolCalls are the calls the model made that were dispatchable.
+	ToolCalls []fantasy.ToolCall
+	// ToolResults answers ToolCalls, in call order.
+	ToolResults []fantasy.ToolResult
+	// Halt is set when a tool (or hook) asked to end the turn.
+	Halt bool
+}
+
+// RunResult is what a completed run reports to its callers.
+type RunResult struct {
+	Steps      []StepResult
+	Response   fantasy.Response
+	TotalUsage fantasy.Usage
+}
+
+// toolResultEvent is one tool result produced by the batch runner.
+type toolResultEvent struct {
+	Result fantasy.ToolResult
+	Meta   any
+	Err    error
+}
+
+// finalResponse picks the most recent step with non-blank text, else the last
+// step's response.
+func finalResponse(steps []StepResult) fantasy.Response {
+	for i := len(steps) - 1; i >= 0; i-- {
+		if strings.TrimSpace(steps[i].Response.Message.Text()) != "" {
+			return steps[i].Response
+		}
+	}
+	if len(steps) > 0 {
+		return steps[len(steps)-1].Response
+	}
+	return fantasy.Response{}
+}
+
 // activeCancel wraps a context.CancelFunc with a unique pointer identity.
 // The pointer is used for compare-and-delete in the dispatch completion path:
 // when a finishing run's deferred cleanup fires, it must only remove its own
@@ -1122,226 +1165,145 @@ func (a *sessionAgent) Run(ctx context.Context, call SessionAgentCall) (result *
 			slog.Error("Failed to record tool call start", "error", err)
 		}
 	}
-	var cfg streamConfig
-	cfg = streamConfig{
-		model:         largeModel,
-		system:        systemPrompt,
-		promptPrefix:  promptPrefix,
-		messages:      history,
-		repair:        repairToolCall,
-		onAuthRefresh: call.OnAuthRefresh,
-		onRetry: func(err *fantasy.Error, delay time.Duration) {
-			logRetryWarning(err, delay)
-			// Reset streamed content so the retried response doesn't
-			// concatenate with partial content from the failed attempt.
-			// On the final attempt (no more retries), any partial content
-			// stays in the message as useful context beneath the error.
-			currentAssistant.ResetStreamedContent()
-			if updateErr := a.messages.Update(genCtx, *currentAssistant); updateErr != nil {
-				slog.Error("Failed to reset message on retry", "error", updateErr)
-			}
-		},
-		prepareStep: func(callContext context.Context, msgs []fantasy.Message) (context.Context, []fantasy.Message, error) {
-			// Use latest tools (updated by SetTools when MCP tools
-			// change), filtered for the session's channel and minus MCP
-			// servers disabled for this repository.
-			stepTools := reportToolStarts(a.filterDisabledMCPTools(
-				callContext,
-				filterToolsForChannel(a.tools.Copy(), call.Channel, a.mcp.GetStates()),
-			), startToolCall)
-			stepTools = markLastToolForCache(capToolResults(stepTools, spillDir, resultLimit))
+	var onRetry = func(err *fantasy.Error, delay time.Duration) {
+		logRetryWarning(err, delay)
+		// Reset streamed content so the retried response doesn't
+		// concatenate with partial content from the failed attempt.
+		// On the final attempt (no more retries), any partial content
+		// stays in the message as useful context beneath the error.
+		currentAssistant.ResetStreamedContent()
+		if updateErr := a.messages.Update(genCtx, *currentAssistant); updateErr != nil {
+			slog.Error("Failed to reset message on retry", "error", updateErr)
+		}
+	}
 
-			// Drain queued follow-up prompts for this step. Calls covered
-			// by a cancel recorded while they sat in the queue are dropped:
-			// a cancel that arrived after a prompt was queued must not let
-			// it run as part of this step. Coverage is per-call by accept
-			// sequence so a follow-up queued after the cancel (higher seq)
-			// is not dropped. A dropped prompt carrying a RunID still gets
-			// its terminal cancelled RunComplete so a caller waiting on it
-			// does not hang. Uncanceled prompts without a RunID are folded
-			// into this turn; uncanceled prompts with a RunID are left
-			// queued so each runs as its own turn (with its own
-			// RunComplete) via the recursive run path below.
-			fold, canceled := a.drainQueueForStep(call.SessionID)
-			a.settleDroppedCalls(canceled)
-			var foldedMessages []fantasy.Message
-			for _, queued := range fold {
-				queued, note := midTurnCall(queued)
-				userMessage, createErr := a.createUserMessage(callContext, queued, note)
-				if createErr != nil {
-					return callContext, msgs, createErr
-				}
-				foldedMessages = append(foldedMessages, userMessage.ToAIMessage()...)
-			}
+	prepareStep := func(callContext context.Context, msgs []fantasy.Message) (context.Context, []fantasy.Message, []fantasyagent.Tool, error) {
+		// Use latest tools (updated by SetTools when MCP tools
+		// change), filtered for the session's channel and minus MCP
+		// servers disabled for this repository.
+		stepTools := reportToolStarts(a.filterDisabledMCPTools(
+			callContext,
+			filterToolsForChannel(a.tools.Copy(), call.Channel, a.mcp.GetStates()),
+		), startToolCall)
+		stepTools = markLastToolForCache(capToolResults(stepTools, spillDir, resultLimit))
 
-			if len(foldedMessages) > 0 {
-				foldedPromptInsertions = append(foldedPromptInsertions, foldedPromptInsertion{
-					index:    len(msgs),
-					messages: foldedMessages,
-				})
-			}
-
-			preparedMessages := applyFoldedPromptInsertions(msgs, foldedPromptInsertions)
-			preparedMessages = uniqueMessageToolCallIDs(preparedMessages)
-			preparedMessages = dropEmptyToolMedia(preparedMessages)
-			if cacheHintsEnabled() {
-				// Cache breakpoints on the last 2 messages; the system
-				// prompt is marked in the request builder.
-				for i := range preparedMessages {
-					if i > len(preparedMessages)-3 {
-						markLastPartCached(&preparedMessages[i])
-					}
-				}
-			}
-			stepTools = wrapToolsWithCacheWarmer(
-				stepTools,
-				newCacheWarmer(largeModel, systemPrompt, promptPrefix, preparedMessages, stepTools, call.ProviderOptions, sessionHeaders(call.SessionID, largeModel.SessionAffinityHeader), cacheWarmEvery),
-			)
-			cfg.tools = stepTools
-
-			sessionLock.Lock()
-			stepMessages = cloneFantasyMessages(preparedMessages)
-			sessionLock.Unlock()
-
-			assistantMsg, createErr := a.messages.Create(callContext, call.SessionID, message.CreateMessageParams{
-				Role:      message.Assistant,
-				Parts:     []message.ContentPart{},
-				Model:     largeModel.modelID(),
-				ModelName: a.modelDisplayName(largeModel.ModelCfg),
-				Provider:  largeModel.ModelCfg.Provider,
-			})
+		// Drain queued follow-up prompts for this step. Calls covered
+		// by a cancel recorded while they sat in the queue are dropped:
+		// a cancel that arrived after a prompt was queued must not let
+		// it run as part of this step. Coverage is per-call by accept
+		// sequence so a follow-up queued after the cancel (higher seq)
+		// is not dropped. A dropped prompt carrying a RunID still gets
+		// its terminal cancelled RunComplete so a caller waiting on it
+		// does not hang. Uncanceled prompts without a RunID are folded
+		// into this turn; uncanceled prompts with a RunID are left
+		// queued so each runs as its own turn (with its own
+		// RunComplete) via the recursive run path below.
+		fold, canceled := a.drainQueueForStep(call.SessionID)
+		a.settleDroppedCalls(canceled)
+		var foldedMessages []fantasy.Message
+		for _, queued := range fold {
+			queued, note := midTurnCall(queued)
+			userMessage, createErr := a.createUserMessage(callContext, queued, note)
 			if createErr != nil {
-				return callContext, preparedMessages, createErr
+				return callContext, msgs, nil, createErr
 			}
-			callContext = context.WithValue(callContext, tools.MessageIDContextKey, assistantMsg.ID)
-			callContext = context.WithValue(callContext, tools.ChannelContextKey, call.Channel)
-			callContext = context.WithValue(callContext, tools.SupportsImagesContextKey, largeModel.CatwalkCfg.Capabilities.Vision)
-			callContext = context.WithValue(callContext, tools.ModelNameContextKey, largeModel.CatwalkCfg.Name)
-			// Tools that report the model (crush_info) read it per call, so a
-			// concurrent session swapping the shared tool list cannot misreport.
-			callContext = context.WithValue(callContext, tools.RunModelContextKey, largeModel.ModelCfg)
-			currentAssistant = &assistantMsg
-			return callContext, preparedMessages, nil
-		},
-		onReasoningDelta: func(text string) error {
-			currentAssistant.AppendReasoningContent(text)
-			return a.messages.Update(genCtx, *currentAssistant)
-		},
-		onReasoningEnd: func(reasoning fantasy.Reasoning) error {
-			storeReasoningMetadata(currentAssistant, reasoning)
-			if reasoning.Producer != "" {
-				currentAssistant.SetReasoningProducer(reasoning.Producer)
-			}
-			currentAssistant.FinishThinking()
-			return a.messages.Update(genCtx, *currentAssistant)
-		},
-		onTextDelta: func(text string) error {
-			currentAssistant.AppendContent(text)
-			return a.messages.Update(genCtx, *currentAssistant)
-		},
-		onToolInputStart: func(id string, toolName string) error {
-			toolCall := message.ToolCall{
-				ID:               id,
-				Name:             toolName,
-				ProviderExecuted: false,
-				Finished:         false,
-			}
-			currentAssistant.AddToolCall(toolCall)
-			// Use parent ctx instead of genCtx to ensure the update succeeds
-			// even if the request is canceled mid-stream
-			return a.messages.Update(ctx, *currentAssistant)
-		},
-		onToolCall: func(tc fantasy.ToolCall) error {
-			input, wasSanitized := sanitizeToolInput(tc.Name, tc.ID, string(tc.Input))
-			if wasSanitized {
-				sanitizedToolCalls.Set(tc.ID, true)
-			}
-			toolCall := message.ToolCall{
-				ID:               tc.ID,
-				Name:             tc.Name,
-				Input:            input,
-				ProviderExecuted: false,
-				Finished:         true,
-			}
-			currentAssistant.AddToolCall(toolCall)
-			// Use parent ctx instead of genCtx to ensure the update succeeds
-			// even if the request is canceled mid-stream
-			return a.messages.Update(ctx, *currentAssistant)
-		},
-		onToolResult: func(result toolResultEvent) error {
-			toolResult := a.convertToToolResult(result)
-			if _, ok := sanitizedToolCalls.Get(result.Result.CallID); ok {
-				toolResult.Content = "Tool call failed: arguments were not valid JSON. Please check your tool call format and try again."
-				toolResult.IsError = true
-			} else if toolResult.IsError && genCtx.Err() != nil {
-				// The turn was cancelled out from under the tool.
-				toolResult.Content = interruptedToolCallResult
-				toolResult.Outcome = message.ToolResultOutcomeInterrupted
-			}
-			if !toolResult.IsError && toolResult.Name != "" {
-				completedToolCalls.Set(toolResult.Name, struct{}{})
-			}
-			toolResult.FinishedAtMs = time.Now().UnixMilli()
-			// Use parent ctx instead of genCtx to ensure the message is created
-			// even if the request is canceled mid-stream
-			_, createMsgErr := a.messages.Create(ctx, currentAssistant.SessionID, message.CreateMessageParams{
-				Role: message.Tool,
-				Parts: []message.ContentPart{
-					toolResult,
-				},
-			})
-			if createMsgErr == nil {
-				answeredToolCalls.Set(result.Result.CallID, struct{}{})
-			}
-			return createMsgErr
-		},
-		onStepFinish: func(stepResult StepResult) error {
-			finishReason, finishMessage, finishDetails := turnFinish(largeModel, call.SessionID, stepResult.Response.Finish)
-			// If a tool result halted the turn (e.g. a hook halt or a
-			// permission denial), the step ends on FinishReasonToolUse but
-			// the model will not be called again. Treat it as the end of the
-			// turn so the UI can render the assistant footer.
-			if finishReason == message.FinishReasonToolUse && stepResult.Halt {
-				finishReason = message.FinishReasonEndTurn
-			}
-			currentAssistant.AddFinish(finishReason, finishMessage, finishDetails)
-			setPrismFromInfo(currentAssistant, stepResult.Response.Info)
-			sessionLock.Lock()
-			defer sessionLock.Unlock()
+			foldedMessages = append(foldedMessages, userMessage.ToAIMessage()...)
+		}
 
-			updatedSession, getSessionErr := a.sessions.Get(ctx, call.SessionID)
-			if getSessionErr != nil {
-				return getSessionErr
-			}
-			usage, estimated := fallbackStepUsage(stepMessages, stepResult)
-			pricingModel := a.modelForStepCost(largeModel, stepResult.Response.Info)
-			a.updateSessionUsage(pricingModel, &updatedSession, usage, reportedCost(usage), estimated)
-			_, sessionErr := a.sessions.Save(ctx, updatedSession)
-			if sessionErr != nil {
-				return sessionErr
-			}
-			currentSession = updatedSession
-			return a.messages.Update(genCtx, *currentAssistant)
-		},
-		stopWhen: []func(steps []StepResult) bool{
-			func(steps []StepResult) bool {
-				if a.disableAutoSummarize {
-					return false
+		if len(foldedMessages) > 0 {
+			foldedPromptInsertions = append(foldedPromptInsertions, foldedPromptInsertion{
+				index:    len(msgs),
+				messages: foldedMessages,
+			})
+		}
+
+		preparedMessages := applyFoldedPromptInsertions(msgs, foldedPromptInsertions)
+		preparedMessages = uniqueMessageToolCallIDs(preparedMessages)
+		preparedMessages = dropEmptyToolMedia(preparedMessages)
+		if cacheHintsEnabled() {
+			// Cache breakpoints on the last 2 messages; the system
+			// prompt is marked in the request builder.
+			for i := range preparedMessages {
+				if i > len(preparedMessages)-3 {
+					markLastPartCached(&preparedMessages[i])
 				}
-				// A context window of zero means unknown: custom and local
-				// models are then never summarized out from under the user.
-				// The reserve also covers the completion this turn would ask
-				// for, which the raw buffer did not. A configured threshold
-				// replaces the built-in reserve.
-				used := currentSession.PromptTokens + currentSession.CompletionTokens
-				cw := int64(largeModel.CatwalkCfg.ContextWindow)
-				if a.autoSummarizeThreshold > 0 {
-					if cw <= 0 || cw-used > summarizeBuffer(cw, a.autoSummarizeThreshold) {
-						return false
-					}
-				} else if !compaction.ShouldCompact(used, cw, call.MaxOutputTokens) {
-					return false
-				}
+			}
+		}
+		stepTools = wrapToolsWithCacheWarmer(
+			stepTools,
+			newCacheWarmer(largeModel, systemPrompt, promptPrefix, preparedMessages, stepTools, call.ProviderOptions, sessionHeaders(call.SessionID, largeModel.SessionAffinityHeader), cacheWarmEvery),
+		)
+
+		sessionLock.Lock()
+		stepMessages = cloneFantasyMessages(preparedMessages)
+		sessionLock.Unlock()
+
+		assistantMsg, createErr := a.messages.Create(callContext, call.SessionID, message.CreateMessageParams{
+			Role:      message.Assistant,
+			Parts:     []message.ContentPart{},
+			Model:     largeModel.modelID(),
+			ModelName: a.modelDisplayName(largeModel.ModelCfg),
+			Provider:  largeModel.ModelCfg.Provider,
+		})
+		if createErr != nil {
+			return callContext, preparedMessages, nil, createErr
+		}
+		callContext = context.WithValue(callContext, tools.MessageIDContextKey, assistantMsg.ID)
+		callContext = context.WithValue(callContext, tools.ChannelContextKey, call.Channel)
+		callContext = context.WithValue(callContext, tools.SupportsImagesContextKey, largeModel.CatwalkCfg.Capabilities.Vision)
+		callContext = context.WithValue(callContext, tools.ModelNameContextKey, largeModel.CatwalkCfg.Name)
+		// Tools that report the model (crush_info) read it per call, so a
+		// concurrent session swapping the shared tool list cannot misreport.
+		callContext = context.WithValue(callContext, tools.RunModelContextKey, largeModel.ModelCfg)
+		currentAssistant = &assistantMsg
+		return callContext, preparedMessages, stepTools, nil
+	}
+
+	finishStep := func(stepResult StepResult) error {
+		finishReason, finishMessage, finishDetails := turnFinish(largeModel, call.SessionID, stepResult.Response.Finish)
+		// If a tool result halted the turn (e.g. a hook halt or a
+		// permission denial), the step ends on FinishReasonToolUse but
+		// the model will not be called again. Treat it as the end of the
+		// turn so the UI can render the assistant footer.
+		if finishReason == message.FinishReasonToolUse && stepResult.Halt {
+			finishReason = message.FinishReasonEndTurn
+		}
+		currentAssistant.AddFinish(finishReason, finishMessage, finishDetails)
+		setPrismFromInfo(currentAssistant, stepResult.Response.Info)
+		sessionLock.Lock()
+		defer sessionLock.Unlock()
+
+		updatedSession, getSessionErr := a.sessions.Get(ctx, call.SessionID)
+		if getSessionErr != nil {
+			return getSessionErr
+		}
+		usage, estimated := fallbackStepUsage(stepMessages, stepResult)
+		pricingModel := a.modelForStepCost(largeModel, stepResult.Response.Info)
+		a.updateSessionUsage(pricingModel, &updatedSession, usage, reportedCost(usage), estimated)
+		_, sessionErr := a.sessions.Save(ctx, updatedSession)
+		if sessionErr != nil {
+			return sessionErr
+		}
+		currentSession = updatedSession
+		return a.messages.Update(genCtx, *currentAssistant)
+	}
+
+	stopWhen := func(steps []StepResult) bool {
+		if !a.disableAutoSummarize {
+			// A context window of zero means unknown: custom and local
+			// models are then never summarized out from under the user.
+			// The reserve also covers the completion this turn would ask
+			// for, which the raw buffer did not. A configured threshold
+			// replaces the built-in reserve.
+			used := currentSession.PromptTokens + currentSession.CompletionTokens
+			cw := int64(largeModel.CatwalkCfg.ContextWindow)
+			shouldCompact := false
+			if a.autoSummarizeThreshold > 0 {
+				shouldCompact = cw > 0 && cw-used <= summarizeBuffer(cw, a.autoSummarizeThreshold)
+			} else {
+				shouldCompact = compaction.ShouldCompact(used, cw, call.MaxOutputTokens)
+			}
+			if shouldCompact {
 				compactedOnFirstStep = len(steps) <= 1
 				if call.contextTooSmall(compactedOnFirstStep) {
 					tooSmall = &contextTooSmallError{contextWindow: cw}
@@ -1349,21 +1311,20 @@ func (a *sessionAgent) Run(ctx context.Context, call SessionAgentCall) (result *
 				}
 				shouldSummarize = true
 				return true
-			},
-			func(steps []StepResult) bool {
-				return hasRepeatedToolCalls(steps, loopDetectionWindowSize, loopDetectionMaxRepeats)
-			},
-			func(steps []StepResult) bool {
-				return call.MaxSteps > 0 && call.continuation.stepsTaken+len(steps) >= call.MaxSteps
-			},
-		},
+			}
+		}
+		if hasRepeatedToolCalls(steps, loopDetectionWindowSize, loopDetectionMaxRepeats) {
+			return true
+		}
+		return call.MaxSteps > 0 && call.continuation.stepsTaken+len(steps) >= call.MaxSteps
 	}
+
 	// Request settings shared by every step of this turn.
 	var maxTokens int
 	if call.MaxOutputTokens > 0 {
 		maxTokens = int(call.MaxOutputTokens)
 	}
-	cfg.request = &fantasy.Request{
+	baseRequest := fantasy.Request{
 		Model:       largeModel.modelID(),
 		MaxTokens:   maxTokens,
 		Temperature: call.Temperature,
@@ -1371,9 +1332,224 @@ func (a *sessionAgent) Run(ctx context.Context, call SessionAgentCall) (result *
 		TopK:        topKInt(call.TopK),
 		Header:      headerMap(sessionHeaders(call.SessionID, largeModel.SessionAffinityHeader)),
 	}
-	call.ProviderOptions.apply(cfg.request)
+	call.ProviderOptions.apply(&baseRequest)
+	newRequest := func() fantasy.Request {
+		req := baseRequest.Clone()
+		setSystem(req, promptPrefix, systemPrompt)
+		return *req
+	}
 
-	result, err = runStream(genCtx, &cfg)
+	var steps []StepResult
+	var stepHistory []fantasy.Message
+	var runErr error
+stepLoop:
+	for {
+		msgs := append(slices.Clone(history), stepHistory...)
+		stepCtx, preparedMessages, stepTools, prepErr := prepareStep(genCtx, msgs)
+		if prepErr != nil {
+			runErr = prepErr
+			break stepLoop
+		}
+
+		req := newRequest()
+		ag := &fantasyagent.Agent{
+			Model: withRetryModel(
+				stepCtx,
+				largeModel,
+				withRetryNotice(onRetry),
+				withAuthRefresh(call.OnAuthRefresh),
+			),
+			Request:     req,
+			Tools:       stepTools,
+			MaxParallel: 5,
+		}
+		toolsForRepair := stepTools
+		ag.Repair = func(ctx context.Context, call fantasy.ToolCall, err error) (fantasy.ToolCall, bool) {
+			return repairToolCall(ctx, call, err, toolsForRepair)
+		}
+
+		state := &fantasyagent.State{Messages: preparedMessages}
+		var (
+			step        StepResult
+			halt        bool
+			dispatched  = make(map[string]bool)
+			toolResults = make(map[string]fantasy.ToolResult)
+			stepErr     error
+			cbErr       error
+		)
+	events:
+		for ev, evErr := range ag.Run(stepCtx, state) {
+			if evErr != nil {
+				stepErr = evErr
+				break events
+			}
+			switch e := ev.(type) {
+			case fantasyagent.TextDelta:
+				currentAssistant.AppendContent(e.Text)
+				if err := a.messages.Update(genCtx, *currentAssistant); err != nil {
+					cbErr = err
+					break events
+				}
+			case fantasyagent.ReasoningDelta:
+				currentAssistant.AppendReasoningContent(e.Text)
+				if err := a.messages.Update(genCtx, *currentAssistant); err != nil {
+					cbErr = err
+					break events
+				}
+			case fantasyagent.ToolInputStart:
+				toolCall := message.ToolCall{
+					ID:               e.CallID,
+					Name:             e.Name,
+					ProviderExecuted: false,
+					Finished:         false,
+				}
+				currentAssistant.AddToolCall(toolCall)
+				// Use parent ctx instead of genCtx to ensure the update succeeds
+				// even if the request is canceled mid-stream
+				if err := a.messages.Update(ctx, *currentAssistant); err != nil {
+					cbErr = err
+					break events
+				}
+			case fantasyagent.ResponseDone:
+				if e.Response != nil {
+					for _, part := range e.Response.Message.Parts {
+						if part.Kind != fantasy.PartReasoning || part.Reasoning == nil {
+							continue
+						}
+						reasoning := *part.Reasoning
+						storeReasoningMetadata(currentAssistant, reasoning)
+						if reasoning.Producer != "" {
+							currentAssistant.SetReasoningProducer(reasoning.Producer)
+						}
+						currentAssistant.FinishThinking()
+						if err := a.messages.Update(genCtx, *currentAssistant); err != nil {
+							cbErr = err
+							break events
+						}
+					}
+					step.Response = *e.Response
+				}
+				step.ToolCalls = e.Calls
+				// Keep the committed assistant message as the step's history
+				// entry, before the tool batch can rewrite calls in the state.
+				if len(state.Messages) > len(preparedMessages) {
+					step.Messages = []fantasy.Message{state.Messages[len(preparedMessages)]}
+				}
+				for _, tc := range e.Calls {
+					dispatched[tc.ID] = true
+					input, wasSanitized := sanitizeToolInput(tc.Name, tc.ID, string(tc.Input))
+					if wasSanitized {
+						sanitizedToolCalls.Set(tc.ID, true)
+					}
+					toolCall := message.ToolCall{
+						ID:               tc.ID,
+						Name:             tc.Name,
+						Input:            input,
+						ProviderExecuted: false,
+						Finished:         true,
+					}
+					currentAssistant.AddToolCall(toolCall)
+					// Use parent ctx instead of genCtx to ensure the update succeeds
+					// even if the request is canceled mid-stream
+					if err := a.messages.Update(ctx, *currentAssistant); err != nil {
+						cbErr = err
+						break events
+					}
+				}
+			case fantasyagent.ToolStart, fantasyagent.ToolRunning, fantasyagent.ToolWaiting, fantasyagent.ToolRepaired, fantasyagent.ResponseStart:
+				// Progress and bookkeeping events; tool execution is reported
+				// through the wrapped tools and ToolDone.
+			case fantasyagent.ToolDone:
+				if !dispatched[e.Call.ID] {
+					continue
+				}
+				toolResults[e.Call.ID] = e.Result
+				result := toolResultEvent{Result: e.Result, Meta: e.Meta, Err: e.Err}
+				toolResult := a.convertToToolResult(result)
+				if _, ok := sanitizedToolCalls.Get(result.Result.CallID); ok {
+					toolResult.Content = "Tool call failed: arguments were not valid JSON. Please check your tool call format and try again."
+					toolResult.IsError = true
+				} else if toolResult.IsError && genCtx.Err() != nil {
+					// The turn was cancelled out from under the tool.
+					toolResult.Content = interruptedToolCallResult
+					toolResult.Outcome = message.ToolResultOutcomeInterrupted
+				}
+				if !toolResult.IsError && toolResult.Name != "" {
+					completedToolCalls.Set(toolResult.Name, struct{}{})
+				}
+				toolResult.FinishedAtMs = time.Now().UnixMilli()
+				// Use parent ctx instead of genCtx to ensure the message is created
+				// even if the request is canceled mid-stream
+				_, createMsgErr := a.messages.Create(ctx, currentAssistant.SessionID, message.CreateMessageParams{
+					Role: message.Tool,
+					Parts: []message.ContentPart{
+						toolResult,
+					},
+				})
+				if createMsgErr == nil {
+					answeredToolCalls.Set(result.Result.CallID, struct{}{})
+				} else {
+					cbErr = createMsgErr
+					break events
+				}
+			case fantasyagent.StepDone:
+				halt = e.Halt
+				if e.Response != nil {
+					step.Response = *e.Response
+				}
+				break events
+			}
+		}
+		if cbErr != nil {
+			runErr = cbErr
+			break stepLoop
+		}
+		if stepErr != nil {
+			runErr = stepErr
+			break stepLoop
+		}
+		if err := stepCtx.Err(); err != nil {
+			runErr = err
+			break stepLoop
+		}
+
+		if len(step.ToolCalls) > 0 {
+			for _, tc := range step.ToolCalls {
+				if tr, ok := toolResults[tc.ID]; ok {
+					step.ToolResults = append(step.ToolResults, tr)
+				}
+			}
+			if len(step.ToolResults) > 0 {
+				parts := make([]fantasy.Part, len(step.ToolResults))
+				for i := range step.ToolResults {
+					parts[i] = fantasy.ToolResultPart(step.ToolResults[i])
+				}
+				step.Messages = append(step.Messages, fantasy.Message{Role: fantasy.RoleTool, Parts: parts})
+			}
+		}
+		step.Halt = halt
+		steps = append(steps, step)
+		stepHistory = append(stepHistory, step.Messages...)
+		if err := finishStep(step); err != nil {
+			runErr = err
+			break stepLoop
+		}
+		if step.Halt || len(step.ToolCalls) == 0 || stopWhen(steps) {
+			break stepLoop
+		}
+	}
+	if runErr == nil {
+		total := fantasy.Usage{}
+		for _, s := range steps {
+			total = total.Add(s.Response.Usage)
+		}
+		result = &RunResult{
+			Steps:      steps,
+			Response:   finalResponse(steps),
+			TotalUsage: total,
+		}
+	}
+	err = runErr
 
 	a.eventPromptResponded(call.SessionID, call.Model, time.Since(startTime).Truncate(time.Second))
 	if err == nil && tooSmall != nil {
@@ -1876,40 +2052,71 @@ func (a *sessionAgent) runSummarize(ctx context.Context, largeModel Model, sessi
 	}
 	summaryOpts := withoutAnthropicThinking(opts)
 	summaryOpts.apply(summaryReq)
-	summaryCfg := streamConfig{
-		model:         largeModel,
-		system:        promptOrBuiltin(a.prompts, "summary"),
-		promptPrefix:  systemPromptPrefix,
-		messages:      append(slices.Clone(aiMsgs), summaryPromptMessage),
-		request:       summaryReq,
-		onAuthRefresh: onAuthRefresh,
-		onReasoningDelta: func(text string) error {
-			summaryMessage.AppendReasoningContent(text)
+	setSystem(summaryReq, systemPromptPrefix, promptOrBuiltin(a.prompts, "summary"))
+	summaryReq.Messages = append(slices.Clone(aiMsgs), summaryPromptMessage)
+
+	summaryModel := withRetryModel(genCtx, largeModel, withAuthRefresh(onAuthRefresh))
+	var acc fantasy.Accumulator
+	var streamErr error
+	for ev, evErr := range summaryModel.Stream(genCtx, summaryReq) {
+		if evErr != nil {
+			streamErr = evErr
+			break
+		}
+		acc.Add(ev)
+		switch ev.Kind {
+		case fantasy.EventTextDelta:
+			summaryMessage.AppendContent(ev.Delta)
+			if note := progress.advance(len(ev.Delta)); note != "" {
+				a.publishSummarizing(sessionID, currentSession.Title, false, note)
+			}
+			if updateErr := a.messages.Update(genCtx, summaryMessage); updateErr != nil {
+				streamErr = updateErr
+			}
+		case fantasy.EventReasoningDelta:
+			summaryMessage.AppendReasoningContent(ev.Delta)
 			if note := progress.advance(0); note != "" {
 				a.publishSummarizing(sessionID, currentSession.Title, false, note)
 			}
-			return a.messages.Update(genCtx, summaryMessage)
-		},
-		onReasoningEnd: func(reasoning fantasy.Reasoning) error {
-			// Handle anthropic signature.
-			if len(reasoning.Signature) > 0 {
-				summaryMessage.AppendReasoningSignature(string(reasoning.Signature))
+			if updateErr := a.messages.Update(genCtx, summaryMessage); updateErr != nil {
+				streamErr = updateErr
 			}
-			if reasoning.Producer != "" {
-				summaryMessage.SetReasoningProducer(reasoning.Producer)
-			}
-			summaryMessage.FinishThinking()
-			return a.messages.Update(genCtx, summaryMessage)
-		},
-		onTextDelta: func(text string) error {
-			summaryMessage.AppendContent(text)
-			if note := progress.advance(len(text)); note != "" {
-				a.publishSummarizing(sessionID, currentSession.Title, false, note)
-			}
-			return a.messages.Update(genCtx, summaryMessage)
-		},
+		}
+		if streamErr != nil {
+			break
+		}
 	}
-	resp, err := runStream(genCtx, &summaryCfg)
+	response := acc.Response()
+	for _, part := range response.Message.Parts {
+		if part.Kind != fantasy.PartReasoning || part.Reasoning == nil {
+			continue
+		}
+		// Handle anthropic signature.
+		reasoning := *part.Reasoning
+		if len(reasoning.Signature) > 0 {
+			summaryMessage.AppendReasoningSignature(string(reasoning.Signature))
+		}
+		if reasoning.Producer != "" {
+			summaryMessage.SetReasoningProducer(reasoning.Producer)
+		}
+		summaryMessage.FinishThinking()
+		if updateErr := a.messages.Update(genCtx, summaryMessage); updateErr != nil {
+			streamErr = updateErr
+		}
+	}
+	var resp *RunResult
+	if streamErr == nil {
+		if !acc.Finished() {
+			streamErr = fantasy.ErrNoFinish
+		} else {
+			resp = &RunResult{
+				Steps:      []StepResult{{Response: *response}},
+				Response:   *response,
+				TotalUsage: response.Usage,
+			}
+		}
+	}
+	err = streamErr
 	if err != nil {
 		isCancelErr := errors.Is(err, context.Canceled)
 		if isCancelErr {
@@ -2781,7 +2988,7 @@ func (a *sessionAgent) generateTitle(ctx context.Context, sessionID string, user
 		{"large", largeModel},
 	}
 
-	var resp *RunResult
+	var resp *fantasy.Response
 	var err error
 	var model Model
 	var success bool
@@ -2800,15 +3007,10 @@ func (a *sessionAgent) generateTitle(ctx context.Context, sessionID string, user
 			Header:    headerMap(sessionHeaders(sessionID, attempt.model.SessionAffinityHeader)),
 		}
 		a.titleProviderOptions(attempt.model).apply(req)
-		cfg := streamConfig{
-			model:        attempt.model,
-			system:       titlePrompt + "\n /no_think",
-			promptPrefix: systemPromptPrefix,
-			messages:     []fantasy.Message{fantasy.User(titleRequestText)},
-			request:      req,
-		}
-		resp, err = runStream(ctx, &cfg)
-		if err == nil && resp.Response.Finish != fantasy.FinishLength {
+		setSystem(req, systemPromptPrefix, titlePrompt+"\n /no_think")
+		req.Messages = []fantasy.Message{fantasy.User(titleRequestText)}
+		resp, err = generateWithRetry(ctx, attempt.model, req)
+		if err == nil && resp.Finish != fantasy.FinishLength {
 			model = attempt.model
 			slog.Debug("Generated title with " + attempt.name + " model")
 			success = true
@@ -2827,7 +3029,7 @@ func (a *sessionAgent) generateTitle(ctx context.Context, sessionID string, user
 
 	// Clean up title.
 	var title string
-	title = strings.ReplaceAll(resp.Response.Message.Text(), "\n", " ")
+	title = strings.ReplaceAll(resp.Message.Text(), "\n", " ")
 
 	// Remove thinking tags if present.
 	title = thinkTagRegex.ReplaceAllString(title, "")
@@ -2847,9 +3049,9 @@ func (a *sessionAgent) generateTitle(ctx context.Context, sessionID string, user
 	}
 
 	// Calculate usage and cost.
-	overrideCost := a.stepsCost(model, resp.Steps)
+	overrideCost := a.stepsCost(model, []StepResult{{Response: *resp}})
 
-	cost := usageCost(model.CatwalkCfg.Pricing, resp.TotalUsage)
+	cost := usageCost(model.CatwalkCfg.Pricing, resp.Usage)
 
 	// Use override cost if available (e.g., from OpenRouter or Hyper Prism).
 	if overrideCost != nil {
@@ -2861,8 +3063,8 @@ func (a *sessionAgent) generateTitle(ctx context.Context, sessionID string, user
 		cost = 0
 	}
 
-	promptTokens := contextTokens(resp.TotalUsage)
-	completionTokens := resp.TotalUsage.OutputTokens
+	promptTokens := contextTokens(resp.Usage)
+	completionTokens := resp.Usage.OutputTokens
 
 	// Atomically update only title and usage fields to avoid overriding other
 	// concurrent session updates.

@@ -258,20 +258,16 @@ func (a *sessionAgent) askObserver(ctx context.Context, sessionID, transcript st
 		MaxTokens: 2048,
 		Header:    headerMap(sessionHeaders(sessionID, model.SessionAffinityHeader)),
 	}
-	cfg := streamConfig{
-		model:    model,
-		system:   observeSystemPrompt + "\n /no_think",
-		messages: []fantasy.Message{fantasy.User(transcript)},
-		request:  req,
-	}
-	resp, err := runStream(ctx, &cfg)
+	setSystem(req, "", observeSystemPrompt+"\n /no_think")
+	req.Messages = []fantasy.Message{fantasy.User(transcript)}
+	resp, err := generateWithRetry(ctx, model, req)
 	if err != nil {
 		return "", fmt.Errorf("observe: %w", err)
 	}
-	if resp.Response.Finish == fantasy.FinishLength {
+	if resp.Finish == fantasy.FinishLength {
 		return "", fmt.Errorf("observe: model hit its output limit")
 	}
-	return resp.Response.Message.Text(), nil
+	return resp.Message.Text(), nil
 }
 
 // observation is one entry as the model is asked to write it.
