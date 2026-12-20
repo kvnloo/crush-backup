@@ -61,6 +61,9 @@ const (
 	PermissionModeYolo
 	// PermissionModeSysadmin never prompts and refuses nothing.
 	PermissionModeSysadmin
+	// PermissionModeAuto lets the reviewer approve requests and prompts
+	// for the rest, as in normal mode.
+	PermissionModeAuto
 )
 
 // SkipsPrompts reports whether the mode answers requests without asking.
@@ -121,6 +124,46 @@ type ModeChangedEvent struct {
 	Mode PermissionMode `json:"mode"`
 }
 
+// Decision is a reviewer's answer about a permission request.
+type Decision int
+
+const (
+	// DecisionApprove lets the request run without a prompt.
+	DecisionApprove Decision = iota
+	// DecisionReject finds the request unsafe. The user is asked, with
+	// the reason shown as the warning.
+	DecisionReject
+	// DecisionAsk leaves the request to the user.
+	DecisionAsk
+)
+
+// String names the decision as the review's answer does.
+func (d Decision) String() string {
+	switch d {
+	case DecisionApprove:
+		return "approve"
+	case DecisionReject:
+		return "reject"
+	case DecisionAsk:
+		return "ask"
+	}
+	return "unknown"
+}
+
+// Verdict is a reviewer's decision about a permission request and the
+// one-line reason behind it.
+type Verdict struct {
+	Decision Decision
+	Reason   string
+}
+
+// Reviewer judges permission requests in auto mode. Only an approving
+// verdict runs a request without a prompt: every other verdict, and every
+// error, leaves the request to the user.
+type Reviewer interface {
+	Review(ctx context.Context, req PermissionRequest) (Verdict, error)
+}
+
 type PermissionRequest struct {
 	ID          string `json:"id"`
 	SessionID   string `json:"session_id"`
@@ -168,6 +211,9 @@ type Service interface {
 	InheritAutoApproval(parentSessionID, childSessionID string)
 	SetPermissionMode(mode PermissionMode)
 	PermissionMode() PermissionMode
+	// SetReviewer sets the judge auto mode asks about requests that would
+	// otherwise be prompted for. Nil leaves every request to the user.
+	SetReviewer(reviewer Reviewer)
 	SubscribeNotifications(ctx context.Context) <-chan pubsub.Event[PermissionNotification]
 	SubscribeModeChanges(ctx context.Context) <-chan pubsub.Event[ModeChangedEvent]
 }
@@ -218,6 +264,7 @@ type permissionService struct {
 	observer              PromptObserver
 	mode                  PermissionMode
 	modeMu                sync.RWMutex
+	reviewer              atomic.Pointer[Reviewer]
 
 	// Requests are processed one at a time per scope (see SessionScope).
 	// activeRequests holds the request each scope is showing, by ID.
@@ -339,28 +386,6 @@ func (s *permissionService) Request(ctx context.Context, opts CreatePermissionRe
 		return true, nil
 	}
 
-	unlock := s.lockScope(ctx, opts.SessionID)
-	defer unlock()
-
-	// tell the UI that a permission was requested
-	s.notificationBroker.Publish(pubsub.CreatedEvent, PermissionNotification{
-		SessionID:  opts.SessionID,
-		ToolCallID: opts.ToolCallID,
-	})
-
-	s.autoApproveSessionsMu.RLock()
-	autoApprove := s.autoApproveSessions[opts.SessionID]
-	s.autoApproveSessionsMu.RUnlock()
-
-	if autoApprove {
-		s.notificationBroker.Publish(pubsub.CreatedEvent, PermissionNotification{
-			SessionID:  opts.SessionID,
-			ToolCallID: opts.ToolCallID,
-			Granted:    true,
-		})
-		return true, nil
-	}
-
 	fileInfo, err := os.Stat(opts.Path)
 	dir := opts.Path
 	if err == nil {
@@ -385,6 +410,45 @@ func (s *permissionService) Request(ctx context.Context, opts CreatePermissionRe
 		Params:      opts.Params,
 		Danger:      opts.Danger,
 		GrantKey:    opts.GrantKey,
+	}
+
+	// Auto mode asks the reviewer about a request the user would otherwise
+	// be asked about. A dangerous request stays the user's call, and a
+	// request the session already answers needs no review.
+	if mode == PermissionModeAuto && opts.Danger == "" && !s.standingGrant(permission) {
+		switch approved, warning := s.review(ctx, permission); {
+		case approved:
+			s.notificationBroker.Publish(pubsub.CreatedEvent, PermissionNotification{
+				SessionID:  opts.SessionID,
+				ToolCallID: opts.ToolCallID,
+				Granted:    true,
+			})
+			return true, nil
+		case warning != "":
+			permission.Danger = warning
+		}
+	}
+
+	unlock := s.lockScope(ctx, opts.SessionID)
+	defer unlock()
+
+	// tell the UI that a permission was requested
+	s.notificationBroker.Publish(pubsub.CreatedEvent, PermissionNotification{
+		SessionID:  opts.SessionID,
+		ToolCallID: opts.ToolCallID,
+	})
+
+	s.autoApproveSessionsMu.RLock()
+	autoApprove := s.autoApproveSessions[opts.SessionID]
+	s.autoApproveSessionsMu.RUnlock()
+
+	if autoApprove {
+		s.notificationBroker.Publish(pubsub.CreatedEvent, PermissionNotification{
+			SessionID:  opts.SessionID,
+			ToolCallID: opts.ToolCallID,
+			Granted:    true,
+		})
+		return true, nil
 	}
 
 	if _, ok := s.sessionPermissions.Get(permissionKeyFor(permission)); ok {
@@ -521,6 +585,42 @@ func (s *permissionService) InheritAutoApproval(parentSessionID, childSessionID 
 	if s.autoApproveSessions[parentSessionID] {
 		s.autoApproveSessions[childSessionID] = true
 	}
+}
+
+// standingGrant reports whether the session already answers req without a
+// prompt: every request of it is approved, or this one was granted for the
+// session.
+func (s *permissionService) standingGrant(req PermissionRequest) bool {
+	s.autoApproveSessionsMu.RLock()
+	autoApprove := s.autoApproveSessions[req.SessionID]
+	s.autoApproveSessionsMu.RUnlock()
+	_, granted := s.sessionPermissions.Get(permissionKeyFor(req))
+	return autoApprove || granted
+}
+
+// review asks the reviewer about a request the user would otherwise be
+// asked about. It reports whether the request was approved, and otherwise
+// what the prompt should warn about: the reviewer's reason for a rejected
+// request, or why no verdict was reached.
+func (s *permissionService) review(ctx context.Context, req PermissionRequest) (approved bool, warning string) {
+	reviewer := s.reviewer.Load()
+	if reviewer == nil || *reviewer == nil {
+		return false, ""
+	}
+	verdict, err := (*reviewer).Review(ctx, req)
+	switch {
+	case err != nil:
+		return false, "auto mode could not review this request: " + err.Error()
+	case verdict.Decision == DecisionApprove:
+		return true, ""
+	case verdict.Decision == DecisionReject:
+		return false, verdict.Reason
+	}
+	return false, ""
+}
+
+func (s *permissionService) SetReviewer(reviewer Reviewer) {
+	s.reviewer.Store(&reviewer)
 }
 
 func (s *permissionService) SubscribeNotifications(ctx context.Context) <-chan pubsub.Event[PermissionNotification] {
