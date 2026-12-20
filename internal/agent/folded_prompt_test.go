@@ -74,7 +74,8 @@ func TestRun_PreservesFoldedQueuedPromptAcrossAutonomousSteps(t *testing.T) {
 	small := &finishStreamModel{text: "title"}
 	echo := fantasyagent.NewTool("echo", "Echo a message.", func(_ context.Context, in struct {
 		Message string `json:"message"`
-	}) (string, error) {
+	},
+	) (string, error) {
 		return in.Message, nil
 	})
 	agent := testSessionAgent(env, model, small, "system", echo)
@@ -133,7 +134,8 @@ func TestRun_FramesFoldedReport(t *testing.T) {
 	small := &finishStreamModel{text: "title"}
 	echo := fantasyagent.NewTool("echo", "Echo a message.", func(_ context.Context, in struct {
 		Message string `json:"message"`
-	}) (string, error) {
+	},
+	) (string, error) {
 		return in.Message, nil
 	})
 	agent := testSessionAgent(env, model, small, "system", echo)

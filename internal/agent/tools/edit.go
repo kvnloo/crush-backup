@@ -204,13 +204,13 @@ func loadExistingFile(edit editContext, filePath, sessionError string) (sessionI
 	fileInfo, err := os.Stat(filePath)
 	if err != nil {
 		if os.IsNotExist(err) {
-			return "", "", "", errors.New(fmt.Sprintf("file not found: %s", filePath))
+			return "", "", "", fmt.Errorf("file not found: %s", filePath)
 		}
-		return "", "", "", errors.New(fmt.Sprintf("Failed to access file: %s", err))
+		return "", "", "", fmt.Errorf("failed to access file: %s", err)
 	}
 
 	if fileInfo.IsDir() {
-		return "", "", "", errors.New(fmt.Sprintf("path is a directory, not a file: %s", filePath))
+		return "", "", "", fmt.Errorf("path is a directory, not a file: %s", filePath)
 	}
 
 	sessionID = GetSessionFromContext(edit.ctx)
@@ -225,17 +225,15 @@ func loadExistingFile(edit editContext, filePath, sessionError string) (sessionI
 
 	modTime := fileInfo.ModTime().Truncate(time.Second)
 	if modTime.After(lastRead) {
-		return "", "", "", errors.New(
-			fmt.Sprintf(
-				"file %s has been modified since it was last read (mod time: %s, last read: %s)",
-				filePath, modTime.Format(time.RFC3339), lastRead.Format(time.RFC3339),
-			),
+		return "", "", "", fmt.Errorf(
+			"file %s has been modified since it was last read (mod time: %s, last read: %s)",
+			filePath, modTime.Format(time.RFC3339), lastRead.Format(time.RFC3339),
 		)
 	}
 
 	content, err := os.ReadFile(filePath)
 	if err != nil {
-		return "", "", "", errors.New(fmt.Sprintf("Failed to read file: %s", err))
+		return "", "", "", fmt.Errorf("failed to read file: %s", err)
 	}
 
 	rawContent = string(content)

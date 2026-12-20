@@ -2,12 +2,11 @@ package agent
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
 	"testing"
-
-	"encoding/json"
 
 	"charm.land/catwalk/v3/pkg/catwalk"
 	"charm.land/fantasy/v2"

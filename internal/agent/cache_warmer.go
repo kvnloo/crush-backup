@@ -118,8 +118,14 @@ func estimatePromptTokens(messages []fantasy.Message, tools []fantasyagent.Tool)
 	if data, err := json.Marshal(messages); err == nil {
 		chars += len(data)
 	}
-	if data, err := json.Marshal(tools); err == nil {
-		chars += len(data)
+	if len(tools) > 0 {
+		specs := make([]fantasy.ToolSpec, len(tools))
+		for i, t := range tools {
+			specs[i] = t.Spec()
+		}
+		if data, err := json.Marshal(specs); err == nil {
+			chars += len(data)
+		}
 	}
 	return int64(chars / cacheWarmCharsPerToken)
 }

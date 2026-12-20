@@ -1165,7 +1165,7 @@ func (a *sessionAgent) Run(ctx context.Context, call SessionAgentCall) (result *
 			slog.Error("Failed to record tool call start", "error", err)
 		}
 	}
-	var onRetry = func(err *fantasy.Error, delay time.Duration) {
+	onRetry := func(err *fantasy.Error, delay time.Duration) {
 		logRetryWarning(err, delay)
 		// Reset streamed content so the retried response doesn't
 		// concatenate with partial content from the failed attempt.
