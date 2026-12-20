@@ -8,11 +8,7 @@ require (
 	charm.land/catwalk/v3 v3.14.0
 	charm.land/cvt v1.0.0
 	charm.land/fang/v2 v2.0.1
-	charm.land/fantasy/v2 v2.0.0
-	charm.land/fantasy/v2/adapters/bedrock/awsauth v0.0.0
-	charm.land/fantasy/v2/adapters/vertex/googleauth v0.0.0
-	charm.land/fantasy/v2/modelcatalog v0.0.0
-	charm.land/fantasy/v2/transport/brotli v0.0.0
+	charm.land/fantasy/v2 v2.0.0-20261220192008-0b15de290652
 	charm.land/glamour/v2 v2.0.1
 	charm.land/lipgloss/v2 v2.0.6
 	charm.land/log/v2 v2.0.1
@@ -178,12 +174,4 @@ require (
 	modernc.org/libc v1.78.0 // indirect
 	modernc.org/mathutil v1.7.1 // indirect
 	modernc.org/memory v1.12.1 // indirect
-)
-
-replace (
-	charm.land/fantasy/v2 => /Users/kierank/code/charm/fantasy-v2
-	charm.land/fantasy/v2/adapters/bedrock/awsauth => /Users/kierank/code/charm/fantasy-v2/adapters/bedrock/awsauth
-	charm.land/fantasy/v2/adapters/vertex/googleauth => /Users/kierank/code/charm/fantasy-v2/adapters/vertex/googleauth
-	charm.land/fantasy/v2/modelcatalog => /Users/kierank/code/charm/fantasy-v2/modelcatalog
-	charm.land/fantasy/v2/transport/brotli => /Users/kierank/code/charm/fantasy-v2/transport/brotli
 )
