@@ -132,6 +132,39 @@ func TestMCPLogins(t *testing.T) {
 		require.Equal(t, [3]string{}, logins(store))
 	})
 
+	t.Run("nothing is left behind of the last one", func(t *testing.T) {
+		store := load(t, `{}`, `{}`)
+		requireFile := func(want string) {
+			t.Helper()
+			data, err := os.ReadFile(GlobalConfigData())
+			require.NoError(t, err)
+			require.JSONEq(t, want, string(data))
+		}
+		// Only a project has the server, so the entry holds just the login.
+		require.NoError(t, os.MkdirAll(filepath.Dir(GlobalConfigData()), 0o755))
+		require.NoError(t, os.WriteFile(GlobalConfigData(), []byte(`{
+			"mcp": {
+				"my.server": {
+					"oauth_token": {"access_token": "a1", "server_url": "`+a+`"}
+				}
+			}
+		}`), 0o600))
+		save(store, "b1", b)
+		save(store, "c1", c)
+		require.NoError(t, store.RemoveMCPLogin(name, a))
+		require.Empty(t, store.Config().MCP, "a broken server is left in every project without it")
+		require.NoError(t, store.RemoveMCPLogin(name, b))
+		require.Equal(t, [3]string{"", "", "c1"}, logins(store))
+		require.NoError(t, store.RemoveMCPLogin(name, c))
+		requireFile(`{"mcp": {}, "mcp_logins": {}}`)
+
+		// An entry that holds more than the login stays.
+		save(store, "a1", a)
+		require.NoError(t, store.SetConfigField(ScopeGlobal, KeyPath("mcp", name, "disabled"), true))
+		require.NoError(t, store.RemoveMCPLogin(name, a))
+		requireFile(`{"mcp": {"my.server": {"disabled": true}}, "mcp_logins": {}}`)
+	})
+
 	t.Run("other config files do not change a saved one", func(t *testing.T) {
 		store := load(t, `{}`, `{"mcp": {"`+name+`": {"type": "http", "url": "`+b+`", "oauth_token": {"server_url": "`+b+`"}}}}`)
 		save(store, "a1", a)

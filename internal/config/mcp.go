@@ -109,7 +109,21 @@ func (s *ConfigStore) RemoveMCPLogin(name, address string) error {
 		if path == "" {
 			return data, nil
 		}
-		return sjson.DeleteBytes(data, path)
+		data, err := sjson.DeleteBytes(data, path)
+		if err != nil {
+			return nil, err
+		}
+		// An empty entry would be a broken server in every project without
+		// this one.
+		for _, section := range []string{"mcp", "mcp_logins"} {
+			entry := KeyPath(section, name)
+			if left := gjson.GetBytes(data, entry); left.IsObject() && len(left.Map()) == 0 {
+				if data, err = sjson.DeleteBytes(data, entry); err != nil {
+					return nil, err
+				}
+			}
+		}
+		return data, nil
 	})
 }
 
