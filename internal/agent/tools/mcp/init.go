@@ -236,6 +236,8 @@ func (mgr *Manager) InitializeSingleForced(ctx context.Context, name string) err
 // resulting session is only committed if the generation is still current, so
 // a config change that restarts the server mid-connect discards this attempt.
 func (mgr *Manager) initClient(ctx context.Context, name string, m config.MCPConfig, gen uint64) error {
+	// The config can hold the login of another server of this name.
+	m.OAuthToken, _ = savedLogin(mgr.cfg, name, m)
 	// OAuth MCPs without a usable cached token require user interaction
 	// (browser auth). If a cached token exists with an access token
 	// (even if expired), try connecting first so the SDK can attempt a
@@ -243,7 +245,7 @@ func (mgr *Manager) initClient(ctx context.Context, name string, m config.MCPCon
 	// all or the token is structurally invalid (empty access token).
 	if m.OAuth && m.Type == config.MCPHttp && !hasUsableToken(m.OAuthToken) {
 		if m.OAuthToken != nil {
-			clearOAuthToken(mgr.cfg, name)
+			clearOAuthToken(mgr.cfg, name, m.OAuthToken)
 		}
 		mgr.updateState(name, StateNeedsAuth, nil, nil, Counts{}, withChannelOptIn(mgr.channelOptIn(name, m)))
 		mgr.clearMCPData(name)
@@ -261,7 +263,7 @@ func (mgr *Manager) initClient(ctx context.Context, name string, m config.MCPCon
 		// StateError.
 		if m.OAuth && m.Type == config.MCPHttp && isOAuthInitErr(err) {
 			if m.OAuthToken != nil {
-				clearOAuthToken(mgr.cfg, name)
+				clearOAuthToken(mgr.cfg, name, m.OAuthToken)
 			}
 			mgr.updateState(name, StateNeedsAuth, nil, nil, Counts{})
 			slog.Info("MCP OAuth token is no longer valid, re-authentication required", "name", name, "error", err)
@@ -323,6 +325,13 @@ func (mgr *Manager) connectAndRegister(ctx context.Context, name string, m confi
 		slog.Debug("Discarding stale MCP session", "name", name)
 		closeSession(name, session)
 		return nil, context.Canceled
+	}
+	// The server accepted a login saved before Crush kept addresses, so it is
+	// for this one.
+	if login, address := savedLogin(mgr.cfg, name, m); login != nil && login.ServerURL == "" {
+		if err := mgr.cfg.SetMCPLoginAddress(name, address); err != nil {
+			slog.Warn("Failed to save the address of an MCP login", "name", name, "error", err)
+		}
 	}
 	return session, nil
 }
@@ -448,6 +457,7 @@ func (mgr *Manager) getOrRenewClient(ctx context.Context, name string) (*ClientS
 	// Capture the generation so a reconcile teardown that lands mid-renewal
 	// invalidates this rebuild instead of letting it clobber the newer one.
 	gen := mgr.currentGen(name)
+	m.OAuthToken, _ = savedLogin(mgr.cfg, name, m) // as initClient does
 	newSess, err := mgr.newSession(ctx, name, m, mgr.cfg.Resolver(), mgr.channelOptIn(name, m))
 	if err != nil {
 		mgr.clearMCPData(name)
@@ -456,7 +466,7 @@ func (mgr *Manager) getOrRenewClient(ctx context.Context, name string) (*ClientS
 		// re-authenticate instead of leaving it in an error state.
 		if m.OAuth && m.Type == config.MCPHttp {
 			if m.OAuthToken != nil && isOAuthInitErr(err) {
-				clearOAuthToken(mgr.cfg, name)
+				clearOAuthToken(mgr.cfg, name, m.OAuthToken)
 			}
 			mgr.updateState(name, StateNeedsAuth, nil, nil, Counts{})
 			slog.Info("MCP OAuth session expired, re-authentication required", "name", name, "error", err)

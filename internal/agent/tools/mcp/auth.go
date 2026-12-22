@@ -166,12 +166,11 @@ func isOAuthInitErr(err error) bool {
 		strings.Contains(msg, "no token available")
 }
 
-// clearOAuthToken removes the persisted OAuth token for a named MCP
+// clearOAuthToken removes the persisted OAuth token tok of a named MCP
 // server from the global config so subsequent startups don't retry
 // with a known-bad refresh token.
-func clearOAuthToken(cfg *config.ConfigStore, name string) {
-	key := config.KeyPath("mcp", name, "oauth_token")
-	if err := cfg.RemoveConfigField(config.ScopeGlobal, key); err != nil {
+func clearOAuthToken(cfg *config.ConfigStore, name string, tok *oauth.Token) {
+	if err := cfg.RemoveMCPLogin(name, tok.ServerURL); err != nil {
 		slog.Warn("Failed to clear stale MCP OAuth token", "name", name, "error", err)
 	}
 }

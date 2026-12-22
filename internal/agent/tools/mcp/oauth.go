@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"net/url"
 	"strings"
 
 	"github.com/charmbracelet/crush/internal/config"
@@ -13,17 +14,43 @@ import (
 
 // newOAuthHandler builds the OAuth handler shared by the HTTP and SSE
 // transports. The Manager registers it once the transport exists.
-func newOAuthHandler(ctx context.Context, cfg *config.ConfigStore, name, url string, m config.MCPConfig, resolver config.VariableResolver) (*mcpoauth.Handler, error) {
+func newOAuthHandler(ctx context.Context, cfg *config.ConfigStore, name, serverURL string, m config.MCPConfig, resolver config.VariableResolver) (*mcpoauth.Handler, error) {
 	preregistered, err := preregisteredClient(m, resolver)
 	if err != nil {
 		return nil, err
 	}
+	address := loginAddress(serverURL)
 	// Trim the trailing slash for PRM discovery compatibility.
-	h, err := mcpoauth.NewHandler(name, strings.TrimSuffix(url, "/"), m.OAuthToken, preregistered, configTokenStore{cfg, name}, mcpoauth.IsInteractive(ctx), m.OAuthCallbackPort)
+	h, err := mcpoauth.NewHandler(name, strings.TrimSuffix(serverURL, "/"), cfg.MCPLogin(name, address), preregistered, configTokenStore{cfg, name, address}, mcpoauth.IsInteractive(ctx), m.OAuthCallbackPort)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create OAuth handler for mcp %q: %w", name, err)
 	}
 	return h, nil
+}
+
+// loginAddress returns the address that a login for the server at serverURL is
+// saved with. It leaves out the query and any password, which can be secret.
+func loginAddress(serverURL string) string {
+	u, err := url.Parse(serverURL)
+	if err != nil {
+		return serverURL
+	}
+	return u.Scheme + "://" + strings.ToLower(u.Host) + strings.TrimSuffix(u.EscapedPath(), "/")
+}
+
+// savedLogin returns the login of the MCP server m, or nil if it has none, and
+// the address that logins for it are saved with.
+func savedLogin(cfg *config.ConfigStore, name string, m config.MCPConfig) (login *oauth.Token, address string) {
+	if !m.OAuth {
+		return nil, ""
+	}
+	serverURL, err := m.ResolvedURL(cfg.Resolver())
+	if err != nil {
+		// Connecting fails the same way, before anything is sent.
+		return m.OAuthToken, ""
+	}
+	address = loginAddress(serverURL)
+	return cfg.MCPLogin(name, address), address
 }
 
 // preregisteredClient resolves the configured OAuth client, which servers
@@ -47,18 +74,17 @@ func preregisteredClient(m config.MCPConfig, resolver config.VariableResolver) (
 	}, nil
 }
 
-// configTokenStore persists an MCP server's OAuth token in global config.
+// configTokenStore persists the OAuth token for an MCP server's address in
+// global config.
 type configTokenStore struct {
-	cfg  *config.ConfigStore
-	name string
-}
-
-func (s configTokenStore) key() string {
-	return config.KeyPath("mcp", s.name, "oauth_token")
+	cfg     *config.ConfigStore
+	name    string
+	address string
 }
 
 func (s configTokenStore) Save(tok *oauth.Token) {
-	if err := s.cfg.SetConfigField(config.ScopeGlobal, s.key(), tok); err != nil {
+	tok.ServerURL = s.address
+	if err := s.cfg.SaveMCPLogin(s.name, tok); err != nil {
 		slog.Warn("Failed to persist MCP OAuth token", "name", s.name, "error", err)
 		return
 	}
@@ -66,7 +92,11 @@ func (s configTokenStore) Save(tok *oauth.Token) {
 }
 
 func (s configTokenStore) Remove(reason error) {
-	if err := s.cfg.RemoveConfigField(config.ScopeGlobal, s.key()); err != nil {
+	login := s.cfg.MCPLogin(s.name, s.address)
+	if login == nil {
+		return
+	}
+	if err := s.cfg.RemoveMCPLogin(s.name, login.ServerURL); err != nil {
 		slog.Warn("Failed to remove rejected MCP OAuth token", "name", s.name, "error", err)
 		return
 	}

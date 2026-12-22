@@ -302,7 +302,9 @@ type MCPConfig struct {
 	OAuthCallbackPort int `json:"oauth_callback_port,omitempty" jsonschema:"description=Fixed localhost port for the OAuth callback, required by providers that enforce exact-match redirect URIs"`
 
 	// OAuthToken is the persisted OAuth token for this server. It is
-	// managed internally and stored in the global data config.
+	// managed internally and stored in the global data config. It can belong
+	// to a server of the same name at another address, so connect with what
+	// [ConfigStore.MCPLogin] returns instead.
 	OAuthToken *oauth.Token `json:"oauth_token,omitempty" jsonschema:"-"`
 
 	// ChannelEnabled enables an MCP server as a channel directly from config,

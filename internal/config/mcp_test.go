@@ -6,7 +6,9 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/charmbracelet/crush/internal/oauth"
 	"github.com/stretchr/testify/require"
+	"github.com/tidwall/gjson"
 )
 
 func TestSetMCPServerDisabledConfigRequiresConfiguredServer(t *testing.T) {
@@ -42,4 +44,106 @@ func TestSetMCPServerDisabledConfigKeepsNamesWhole(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestMCPLogins covers the logins of servers that share a name.
+func TestMCPLogins(t *testing.T) {
+	const (
+		name = "my.server"
+		a    = "https://a.example.com/mcp"
+		b    = "https://b.example.com/mcp"
+		c    = "https://c.example.com/mcp"
+	)
+	load := func(t *testing.T, user, project string) *ConfigStore {
+		t.Helper()
+		workDir, dataDir := isolateLoadEnv(t)
+		t.Setenv("CRUSH_DISABLE_PROVIDER_AUTO_UPDATE", "1")
+		resetProviderState()
+		t.Cleanup(resetProviderState)
+		require.NoError(t, os.MkdirAll(filepath.Dir(GlobalConfig()), 0o755))
+		require.NoError(t, os.WriteFile(GlobalConfig(), []byte(user), 0o600))
+		require.NoError(t, os.WriteFile(filepath.Join(workDir, "crush.json"), []byte(project), 0o600))
+		store, err := Load(t.Context(), workDir, dataDir, false)
+		require.NoError(t, err)
+		return store
+	}
+	save := func(store *ConfigStore, token, address string) {
+		require.NoError(t, store.SaveMCPLogin(name, &oauth.Token{AccessToken: token, ServerURL: address}))
+	}
+	// logins returns the tokens for a, b and c.
+	logins := func(store *ConfigStore) (tokens [3]string) {
+		for i, address := range []string{a, b, c} {
+			if login := store.MCPLogin(name, address); login != nil {
+				tokens[i] = login.AccessToken
+			}
+		}
+		return tokens
+	}
+	// inEntry returns the token in the server's entry, which is the one older
+	// versions of Crush use.
+	inEntry := func(t *testing.T) string {
+		data, err := os.ReadFile(GlobalConfigData())
+		require.NoError(t, err)
+		return gjson.GetBytes(data, KeyPath("mcp", name, "oauth_token", "access_token")).String()
+	}
+
+	t.Run("each address has its own", func(t *testing.T) {
+		store := load(t, `{}`, `{}`)
+		require.Equal(t, [3]string{}, logins(store))
+		save(store, "a1", a)
+		save(store, "b1", b)
+		require.Equal(t, [3]string{"a1", "b1", ""}, logins(store))
+		save(store, "a2", a)
+		save(store, "b2", b)
+		require.Equal(t, [3]string{"a2", "b2", ""}, logins(store))
+		require.Equal(t, "a2", inEntry(t))
+
+		require.NoError(t, store.RemoveMCPLogin(name, b))
+		require.Equal(t, [3]string{"a2", "", ""}, logins(store))
+		save(store, "b3", b)
+		require.NoError(t, store.RemoveMCPLogin(name, a))
+		require.Equal(t, [3]string{"", "b3", ""}, logins(store))
+	})
+
+	t.Run("one without an address counts where there is no other", func(t *testing.T) {
+		store := load(t, `{}`, `{}`)
+		save(store, "a1", a)
+		save(store, "b1", b)
+		// An older version of Crush renews the one in the entry.
+		require.NoError(t, store.SetConfigField(ScopeGlobal, KeyPath("mcp", name, "oauth_token"), oauth.Token{AccessToken: "a2"}))
+		require.Equal(t, [3]string{"a2", "b1", "a2"}, logins(store))
+		require.NoError(t, store.RemoveMCPLogin(name, a))
+		require.Equal(t, [3]string{"a2", "b1", "a2"}, logins(store), "it is not known to be for a")
+
+		require.NoError(t, store.SetMCPLoginAddress(name, a))
+		require.Equal(t, [3]string{"a2", "b1", ""}, logins(store))
+		require.NoError(t, store.SetMCPLoginAddress(name, c))
+		require.Equal(t, [3]string{"a2", "b1", ""}, logins(store), "it has an address already")
+	})
+
+	t.Run("one without an address is replaced or removed", func(t *testing.T) {
+		store := load(t, `{}`, `{}`)
+		save(store, "old", "")
+		save(store, "a1", a)
+		require.Equal(t, [3]string{"a1", "", ""}, logins(store))
+		require.NoError(t, store.RemoveMCPLogin(name, a))
+		save(store, "old", "")
+		require.NoError(t, store.RemoveMCPLogin(name, ""))
+		require.Equal(t, [3]string{}, logins(store))
+	})
+
+	t.Run("other config files do not change a saved one", func(t *testing.T) {
+		store := load(t, `{}`, `{"mcp": {"`+name+`": {"type": "http", "url": "`+b+`", "oauth_token": {"server_url": "`+b+`"}}}}`)
+		save(store, "a1", a)
+		require.Equal(t, [3]string{"a1", "", ""}, logins(store))
+	})
+
+	t.Run("another config file can hold one", func(t *testing.T) {
+		store := load(t, `{"mcp": {"`+name+`": {"type": "http", "url": "`+a+`", "oauth_token": {"access_token": "mine"}}}}`, `{}`)
+		require.NoError(t, store.SetMCPLoginAddress(name, a))
+		require.NoError(t, store.RemoveMCPLogin(name, ""))
+		require.Equal(t, [3]string{"mine", "mine", "mine"}, logins(store))
+		save(store, "a1", a)
+		require.Equal(t, [3]string{"a1", "", ""}, logins(store))
+	})
 }
