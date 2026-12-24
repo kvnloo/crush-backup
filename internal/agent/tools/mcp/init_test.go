@@ -1008,7 +1008,7 @@ func TestMain(m *testing.M) {
 				return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: id}}}, nil, nil
 			},
 		)
-		if err := server.Run(context.Background(), &mcp.StdioTransport{}); err != nil {
+		if err := server.Run(context.Background(), breakable(server)); err != nil {
 			os.Exit(1)
 		}
 		os.Exit(0)

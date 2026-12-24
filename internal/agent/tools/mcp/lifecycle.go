@@ -140,7 +140,8 @@ func mcpConfigEqual(a, b config.MCPConfig) bool {
 		slices.Equal(a.DisabledTools, b.DisabledTools) &&
 		slices.Equal(a.EnabledTools, b.EnabledTools) &&
 		a.Timeout == b.Timeout &&
-		boolPtrEqual(a.Sessionless, b.Sessionless) &&
+		ptrEqual(a.ToolTimeout, b.ToolTimeout) &&
+		ptrEqual(a.Sessionless, b.Sessionless) &&
 		maps.Equal(a.Headers, b.Headers) &&
 		a.OAuth == b.OAuth &&
 		a.OAuthClientID == b.OAuthClientID &&
@@ -149,8 +150,8 @@ func mcpConfigEqual(a, b config.MCPConfig) bool {
 		a.ChannelEnabled == b.ChannelEnabled
 }
 
-// boolPtrEqual compares two *bool by value, treating two nils as equal.
-func boolPtrEqual(a, b *bool) bool {
+// ptrEqual compares two pointers by value, treating two nils as equal.
+func ptrEqual[T comparable](a, b *T) bool {
 	if a == nil || b == nil {
 		return a == b
 	}

@@ -62,6 +62,9 @@ The type defaults to `stdio`, which runs `--command` with its `--args` and
 `--env`. `http` and `sse` servers connect to `--url` and send any `--header`s.
 A server gets 10 seconds to start unless you set `--timeout`.
 
+A tool call or resource read gets 10 minutes to answer. If a server's tools need longer, or you
+want to give up sooner, set `--tool-timeout` in seconds. `0` removes the limit.
+
 To limit which of a server's tools the agent sees, `--disabled-tools` hides the
 ones you name, and `--enabled-tools` hides everything except the ones you name.
 Both are repeatable. `--disabled true` keeps a server in your config without
