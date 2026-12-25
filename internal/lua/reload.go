@@ -345,6 +345,8 @@ func addedKind(value any) string {
 		return "tool"
 	case *Provider:
 		return "provider"
+	case *Panel:
+		return "panel"
 	}
 	return ""
 }
