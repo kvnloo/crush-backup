@@ -50,7 +50,7 @@ func TestPinnedRunUsesSessionModelInTools(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, coord.SetSessionModel(t.Context(), sess.ID, config.SelectedModel{Provider: "other", Model: "other-model"}))
 
-	_, err = coord.run(t.Context(), nil, nil, sess.ID, "report your model")
+	_, err = coord.run(t.Context(), nil, nil, nil, sess.ID, "report your model")
 	require.NoError(t, err)
 
 	bash := bashToolOf(t, coord.mainAgent)

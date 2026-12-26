@@ -469,8 +469,8 @@ func (bs *BackgroundShell) Wait() {
 	<-bs.done
 }
 
-// ReportWhenDone arranges for report to run once, on its own goroutine,
-// after the shell exits. It does not run if the shell was killed, or if a
+// ReportWhenDone arranges for report to be called once after the shell exits.
+// WillReport is true until it returns, so it must not block. It does not run if the shell was killed, or if a
 // reader holding [BackgroundShell.Read] saw the shell finish, since the
 // caller already knows the result either way. Two narrow races can still
 // show the caller the result twice, both harmless: a reader that starts
@@ -513,8 +513,15 @@ func (bs *BackgroundShell) maybeReport() {
 	if bs.report == nil || bs.killed.Load() || bs.readers > 0 || bs.claimed {
 		return
 	}
+	bs.report()
 	bs.claimed = true
-	go bs.report()
+}
+
+// WillReport reports whether the shell reports by itself once it exits.
+func (bs *BackgroundShell) WillReport() bool {
+	bs.reportMu.Lock()
+	defer bs.reportMu.Unlock()
+	return bs.report != nil && !bs.killed.Load() && !bs.claimed
 }
 
 func (bs *BackgroundShell) WaitContext(ctx context.Context) bool {

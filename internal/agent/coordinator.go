@@ -235,6 +235,7 @@ type coordinator struct {
 
 	// dispatched tracks detached subagents by parent session and label.
 	dispatched *csync.Map[string, *dispatchedAgent]
+	reports    reportsUnderway
 	// dispatchMu makes checking a label and registering it one step.
 	dispatchMu sync.Mutex
 	// dispatchRuns counts subagent run goroutines. They outlive settling
@@ -507,12 +508,19 @@ func (c *coordinator) upgradeIfIdle() {
 
 // Run implements Coordinator.
 func (c *coordinator) Run(ctx context.Context, sessionID string, prompt string, attachments ...message.Attachment) (*fantasy.AgentResult, error) {
-	return c.run(ctx, nil, nil, sessionID, prompt, attachments...)
+	return c.run(ctx, nil, nil, nil, sessionID, prompt, attachments...)
 }
 
 // RunAccepted implements Coordinator.
 func (c *coordinator) RunAccepted(ctx context.Context, accept *AcceptedRun, sessionID string, prompt string, attachments ...message.Attachment) (*fantasy.AgentResult, error) {
-	return c.run(ctx, accept, nil, sessionID, prompt, attachments...)
+	return c.run(ctx, accept, nil, nil, sessionID, prompt, attachments...)
+}
+
+// runReport delivers a subagent or job report: it folds into a turn in progress, or
+// starts one.
+func (c *coordinator) runReport(ctx context.Context, sessionID string, report message.SubAgentReport, handedOver func()) (*fantasy.AgentResult, error) {
+	defer handedOver()
+	return c.run(ctx, nil, &report, handedOver, sessionID, report.PromptText())
 }
 
 // run is the shared implementation behind Run and RunAccepted. When
@@ -520,13 +528,7 @@ func (c *coordinator) RunAccepted(ctx context.Context, accept *AcceptedRun, sess
 // Accepted so sessionAgent.Run can consume the accept reservation under
 // dispatchMu; when nil (the in-process/local path) no accept tracking
 // applies.
-// runReport delivers a subagent or job report: it folds into a turn in progress, or
-// starts one.
-func (c *coordinator) runReport(ctx context.Context, sessionID string, report message.SubAgentReport) (*fantasy.AgentResult, error) {
-	return c.run(ctx, nil, &report, sessionID, report.PromptText())
-}
-
-func (c *coordinator) run(ctx context.Context, accept *AcceptedRun, report *message.SubAgentReport, sessionID string, prompt string, attachments ...message.Attachment) (*fantasy.AgentResult, error) {
+func (c *coordinator) run(ctx context.Context, accept *AcceptedRun, report *message.SubAgentReport, handedOver func(), sessionID string, prompt string, attachments ...message.Attachment) (*fantasy.AgentResult, error) {
 	if err := c.readyWg.Wait(); err != nil {
 		return nil, err
 	}
@@ -631,6 +633,7 @@ func (c *coordinator) run(ctx context.Context, accept *AcceptedRun, report *mess
 			OnComplete:        onComplete,
 			Accepted:          accept,
 			OnAuthRefresh:     c.makeAuthRefreshCallback(providerCfg),
+			handedOver:        handedOver,
 		})
 	}
 	accept.awaitTurn(ctx)
@@ -1188,6 +1191,7 @@ func (c *coordinator) buildAgentWithModels(ctx context.Context, ready *errgroup.
 		QueueChanged:           queueChanged,
 		Hooks:                  c.hookRunner,
 		ShellEnv:               c.shellEnv,
+		BackgroundWork:         c.backgroundWork,
 		titles:                 &c.titles,
 		Ledger:                 c.ledger,
 		ObserveMemory:          c.observesMemory(isSubAgent),

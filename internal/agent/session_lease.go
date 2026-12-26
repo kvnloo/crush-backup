@@ -64,6 +64,9 @@ func (a *sessionAgent) admit(ctx context.Context, call SessionAgentCall) (*sessi
 		lease = a.lease(ctx, call.SessionID, call.ClientID)
 	}
 	call.Accepted.Close()
+	if call.handedOver != nil {
+		call.handedOver()
+	}
 	mu.Unlock()
 
 	if canceled {
@@ -200,7 +203,7 @@ func (a *sessionAgent) announceTurn(ctx context.Context, call SessionAgentCall, 
 	if out.assistant != nil && !out.continued {
 		a.fireTurnHook(ctx, call, turnEndEvent(nil, out.assistant))
 	}
-	if !call.NonInteractive && a.notify != nil {
+	if !out.continued && !call.NonInteractive && a.notify != nil {
 		a.notify.Publish(pubsub.CreatedEvent, notify.Notification{
 			SessionID:    call.SessionID,
 			SessionTitle: out.sessionTitle,
@@ -222,6 +225,10 @@ func (a *sessionAgent) completeTurn(ctx context.Context, call SessionAgentCall, 
 	if out.assistant != nil {
 		complete.MessageID = out.assistant.ID
 		complete.Text = out.assistant.Content().String()
+	}
+	// A waiter on a RunID gets no other text than this.
+	if call.RunID != "" {
+		complete.Text = call.fullReply(complete.Text)
 	}
 	if out.err != nil {
 		complete.Error = out.err.Error()
@@ -250,6 +257,14 @@ func (a *sessionAgent) failTurn(ctx context.Context, call SessionAgentCall, assi
 	// Fire once the turn's final state is written, and outlive the canceled
 	// run context.
 	defer a.fireTurnHook(context.WithoutCancel(ctx), call, turnEndEvent(err, assistant))
+	// A channel sender sees no error, so say so, after any earlier answer.
+	defer func() {
+		var note string
+		if channelErrorReplyWanted(call.Channel, err) {
+			note = "Something went wrong while handling your message. Please try again."
+		}
+		a.sendChannelReply(ctx, call, call.fullReply(note), completedTools)
+	}()
 	if assistant == nil {
 		// Canceled before the first step created an assistant message, so
 		// leave a record of the cancellation.
@@ -264,13 +279,6 @@ func (a *sessionAgent) failTurn(ctx context.Context, call SessionAgentCall, assi
 	defer cancel()
 	if updateErr := a.messages.Update(writeCtx, *assistant); updateErr != nil {
 		return updateErr
-	}
-	// A channel-originated turn has no caller watching the error, so tell
-	// the channel side instead of leaving the sender hanging.
-	if channelErrorReplyWanted(call.Channel, err) {
-		a.sendChannelReply(ctx, call,
-			"Something went wrong while handling your message. Please try again.",
-			completedTools)
 	}
 	return err
 }

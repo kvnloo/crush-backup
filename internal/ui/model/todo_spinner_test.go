@@ -28,6 +28,7 @@ func newTodoSpinnerTestUI(t *testing.T) (*UI, *time.Time) {
 		},
 	}
 	u.todoIsSpinning = true
+	u.probedSession, u.probedSessionBusy = "s1", true
 	now := time.Unix(1000, 0)
 	u.animClock.now = func() time.Time { return now }
 	u.updateLayoutAndSize()
@@ -89,4 +90,28 @@ func TestTodoSpinner_TickRedrawsOnlyWhenTheGlyphChanges(t *testing.T) {
 	require.Equal(t, 1, u.frames.hits, "a moved todo glyph must not be served from cache")
 	require.NotEqual(t, first.Content, second.Content)
 	require.Equal(t, spinnerFrameIndex(*now), u.lastTodoSpinnerFrame)
+}
+
+func TestTodoPill_SaysWhyNothingMoves(t *testing.T) {
+	t.Parallel()
+	u, _ := newTodoSpinnerTestUI(t)
+	pill := func() string {
+		u.renderPills()
+		return ansi.Strip(u.pillsView)
+	}
+
+	require.Contains(t, pill(), "Doing second")
+
+	u.agentBusyCache.val = true
+	u.probedSessionBusy = false
+	require.Contains(t, pill(), "paused", "another session being busy does not matter")
+	require.NotContains(t, pill(), "Doing second")
+
+	u.backgroundJobs = 1
+	require.Contains(t, pill(), "waiting on 1 job")
+	u.subAgentsRunning = 2
+	require.Contains(t, pill(), "waiting on 2 agents")
+
+	u.session.Todos[1].Blocked = "the API key"
+	require.Contains(t, pill(), "needs you: the API key")
 }

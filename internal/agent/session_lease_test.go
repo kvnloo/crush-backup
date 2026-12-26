@@ -393,7 +393,7 @@ func TestCoordinatorReportsATurnBeforeTheQueueRuns(t *testing.T) {
 	require.NoError(t, err)
 
 	run := func(id string) {
-		_, _ = coord.run(WithRunCompleteMarker(WithRunID(t.Context(), id)), nil, nil, sess.ID, id)
+		_, _ = coord.run(WithRunCompleteMarker(WithRunID(t.Context(), id)), nil, nil, nil, sess.ID, id)
 	}
 	done := make(chan struct{})
 	go func() {

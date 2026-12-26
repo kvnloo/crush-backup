@@ -31,6 +31,7 @@ func (a *sessionAgent) CancelClient(sessionID, clientID string) {
 
 	if l, ok := a.activeRequests.Get(sessionID); ok && l.clientID == clientID {
 		l.cancel()
+		a.todoRequests.drop(sessionID)
 	}
 
 	// As Cancel does, cover the prompts accepted but not running yet.

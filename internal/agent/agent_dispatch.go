@@ -507,7 +507,10 @@ func (c *coordinator) runDispatched(ctx context.Context, entry *dispatchedAgent,
 		c.rollUpDispatchCost(context.Background(), entry)
 		// Settle before reporting: the report starts a parent turn, and
 		// that turn may well send this subagent a follow-up, which needs
-		// it idle.
+		// it idle. It counts as underway first, so the parent never
+		// takes the subagent for gone.
+		handedOver := c.reports.add(entry.ParentSessionID)
+		defer handedOver()
 		stopReason, report := entry.settle(gen, runOutcome{resp, err})
 		c.pruneDispatched()
 		if !report {
@@ -516,7 +519,7 @@ func (c *coordinator) runDispatched(ctx context.Context, entry *dispatchedAgent,
 
 		switch stopReason {
 		case "":
-			c.reportDispatchResult(entry, resp, err)
+			c.reportDispatchResult(entry, resp, err, handedOver)
 		case stopForShutdown, stopForDelete:
 		default:
 			// A stopped subagent has nothing to report and its parent
@@ -618,7 +621,7 @@ func (c *coordinator) rollUpDispatchCost(ctx context.Context, entry *dispatchedA
 // it folds into a turn in progress or starts one. A busy parent queues it,
 // and it reaches the transcript when the model reads it; if waking the parent
 // fails before then, it is recorded anyway so it is never lost.
-func (c *coordinator) reportDispatchResult(entry *dispatchedAgent, resp fantasy.ToolResponse, err error) {
+func (c *coordinator) reportDispatchResult(entry *dispatchedAgent, resp fantasy.ToolResponse, err error, handedOver func()) {
 	var (
 		body   string
 		failed bool
@@ -638,15 +641,15 @@ func (c *coordinator) reportDispatchResult(entry *dispatchedAgent, resp fantasy.
 		Failed: failed,
 		Model:  modelDisplayName(entry.runner().Model()),
 	}
-	c.deliverReport(entry.ParentSessionID, report)
+	c.deliverReport(entry.ParentSessionID, report, handedOver)
 }
 
 // deliverReport folds report into sessionID's turn in progress or starts
 // one. If waking the session fails, the report is recorded anyway so it is
 // never lost.
-func (c *coordinator) deliverReport(sessionID string, report message.SubAgentReport) {
+func (c *coordinator) deliverReport(sessionID string, report message.SubAgentReport, handedOver func()) {
 	ctx := context.Background()
-	if _, err := c.runReport(ctx, sessionID, report); err != nil {
+	if _, err := c.runReport(ctx, sessionID, report, handedOver); err != nil {
 		slog.Error(
 			"Failed to wake the session with a report",
 			"label", report.Label,
