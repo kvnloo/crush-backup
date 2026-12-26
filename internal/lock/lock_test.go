@@ -166,3 +166,18 @@ func TestFile_ConcurrentAcquirers(t *testing.T) {
 	require.Equal(t, n, finished)
 	require.Equal(t, 1, maxSeen, "lock must be mutually exclusive")
 }
+
+func TestHeldLeavesNoFile(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "a.lock")
+	require.False(t, Held(path))
+	require.NoFileExists(t, path)
+
+	release, err := TryFile(path)
+	require.NoError(t, err)
+	require.True(t, Held(path))
+	require.False(t, Abandoned(path, 0))
+	release()
+	require.False(t, Held(path))
+	require.True(t, Abandoned(path, 0))
+	require.False(t, Abandoned(path, time.Hour))
+}

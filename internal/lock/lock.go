@@ -23,6 +23,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"time"
 )
 
 // ErrContended is returned by TryFile when the lock is already held by
@@ -72,4 +73,27 @@ func TryFile(path string) (func(), error) {
 		release()
 		f.Close()
 	}, nil
+}
+
+// Held reports whether the lock at path is taken. Unlike TryFile it never
+// creates the file. A file it cannot check counts as held.
+func Held(path string) bool {
+	f, err := os.OpenFile(path, os.O_RDWR, 0)
+	if err != nil {
+		return !errors.Is(err, os.ErrNotExist)
+	}
+	defer f.Close()
+	release, err := tryLockFile(f)
+	if err != nil {
+		return true
+	}
+	release()
+	return false
+}
+
+// Abandoned reports whether the lock file at path is at least minAge old and
+// nobody holds it. The age spares a file its owner has yet to lock.
+func Abandoned(path string, minAge time.Duration) bool {
+	info, err := os.Stat(path)
+	return err == nil && time.Since(info.ModTime()) >= minAge && !Held(path)
 }

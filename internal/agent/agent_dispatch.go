@@ -69,6 +69,8 @@ type AgentSendResponseMetadata struct {
 	Provider  string `json:"provider,omitempty"`
 	Reasoning string `json:"reasoning,omitempty"`
 	RunModel  string `json:"run_model,omitempty"`
+	// Instance is the running Crush the subagent works in.
+	Instance string `json:"instance,omitempty"`
 }
 
 // AgentDispatchResponseMetadata records a started dispatch's override as the
@@ -85,6 +87,8 @@ type AgentDispatchResponseMetadata struct {
 	// rebuilds it without bash, and only such a subagent can be resumed
 	// from plan mode.
 	ReadOnly bool `json:"read_only,omitempty"`
+	// Instance is the running Crush the subagent works in.
+	Instance string `json:"instance,omitempty"`
 }
 
 type AgentSendParams struct {
@@ -478,6 +482,7 @@ func (c *coordinator) agentDispatchTool(ctx context.Context, parentAgentID strin
 			})
 
 			meta := AgentDispatchResponseMetadata{
+				Instance: c.instance,
 				Label:    label,
 				RunModel: modelDisplayName(agent.Model()),
 				ReadOnly: readOnly,
@@ -776,7 +781,7 @@ func (c *coordinator) agentSendTool(parentAgentID string) fantasy.AgentTool {
 					return fantasy.WithResponseMetadata(fantasy.NewTextResponse(fmt.Sprintf(
 						"Delivered to %q, which had finished. It will answer in a new report.",
 						label,
-					)+reportArrivesOnItsOwn), AgentSendResponseMetadata{Label: label, Reopened: true}), nil
+					)+reportArrivesOnItsOwn), AgentSendResponseMetadata{Label: label, Reopened: true, Instance: c.instance}), nil
 				}
 			}
 			if ctx.Err() != nil {
@@ -900,10 +905,29 @@ func (c *coordinator) rehydrateDispatch(ctx context.Context, parentSessionID, la
 	if !ok {
 		return nil, fmt.Errorf("no dispatch recorded for label %q", label)
 	}
+	if c.runsElsewhere(record) {
+		return nil, fmt.Errorf("subagent %q is running in another Crush window", label)
+	}
+	entry, err := c.rebuildDispatch(ctx, parentSessionID, record)
+	if err != nil {
+		return nil, err
+	}
+	c.dispatchMu.Lock()
+	defer c.dispatchMu.Unlock()
+	if existing, ok := c.dispatched.Get(dispatchKey(parentSessionID, label)); ok {
+		return existing, nil
+	}
+	c.dispatched.Set(dispatchKey(parentSessionID, label), entry)
+	return entry, nil
+}
+
+// rebuildDispatch rebuilds a recorded subagent without registering it.
+func (c *coordinator) rebuildDispatch(ctx context.Context, parentSessionID string, record *dispatchRecord) (*dispatchedAgent, error) {
+	label := record.Label
 	// A backgrounded search ran on a fetch subagent, not a task agent, so
 	// it cannot be rebuilt from the task variants below. Its session is
 	// kept, but reopening it after a restart is not supported.
-	if record.Tool == tools.AgenticFetchToolName {
+	if !record.rebuildable() {
 		return nil, fmt.Errorf("subagent %q was a search and cannot be resumed", label)
 	}
 
@@ -953,13 +977,6 @@ func (c *coordinator) rehydrateDispatch(ctx context.Context, parentSessionID, la
 	// billed for all of it during the original run, so starting from zero
 	// would bill the whole total a second time.
 	entry.rolledUpCost.Store(math.Float64bits(child.Cost))
-
-	c.dispatchMu.Lock()
-	defer c.dispatchMu.Unlock()
-	if existing, ok := c.dispatched.Get(dispatchKey(parentSessionID, label)); ok {
-		return existing, nil
-	}
-	c.dispatched.Set(dispatchKey(parentSessionID, label), entry)
 	return entry, nil
 }
 
