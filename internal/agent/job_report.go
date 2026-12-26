@@ -25,7 +25,9 @@ func (c *coordinator) reportJob(sessionID string, job *shell.BackgroundShell) {
 	}
 	opts := c.cfg.Config().Options
 	ctx := redact.WithEnabled(context.Background(), opts.SecretsRedacted())
-	c.deliverReport(sessionID, jobReport(ctx, job, opts.DataDirectory))
+	report := jobReport(ctx, job, opts.DataDirectory)
+	report.Instance = c.instance
+	c.deliverReport(sessionID, report)
 }
 
 // jobReport describes a finished job: its command, how it ended, how long

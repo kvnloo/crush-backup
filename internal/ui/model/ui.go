@@ -549,6 +549,11 @@ type UI struct {
 	pillsExpanded      bool
 	pillsAutoExpanded  bool
 	focusedPillSection pillSection
+	// interrupted is cut-off work waiting for the next message.
+	interrupted []message.InterruptedWork
+	// recoveryGen counts prompts that took interrupted work, so an older
+	// read cannot bring it back.
+	recoveryGen uint64
 	// promptQueue is what the queue pill shows. Its server side is
 	// event-driven with a TTL backstop, fetched off-thread by
 	// dispatchPromptQueueRefresh (see workspace_cache.go).
@@ -1175,7 +1180,7 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			cmds = append(cmds, cmd)
 		}
 	case pubsub.Event[notify.RunComplete]:
-		m.endPendingTurn(msg.Payload.SessionID)
+		cmds = append(cmds, m.endPendingTurn(msg.Payload.SessionID))
 		if cmd := m.handlePlanHandoff(msg.Payload); cmd != nil {
 			cmds = append(cmds, cmd)
 		}
@@ -1204,8 +1209,7 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if msg.err != nil {
 			// The run never started, so no terminal event is coming to
 			// retire its spinner.
-			m.endPendingTurn(msg.sessionID)
-			cmds = append(cmds, util.ReportError(msg.err))
+			cmds = append(cmds, m.endPendingTurn(msg.sessionID), util.ReportError(msg.err))
 		}
 		// A prompt was just accepted (run started or enqueued): fetch the
 		// authoritative busy/queue state to confirm the optimistic values
@@ -1218,6 +1222,8 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if cmd := m.dispatchPromptQueueRefresh(); cmd != nil {
 			cmds = append(cmds, cmd)
 		}
+	case interruptedMsg:
+		m.applyInterrupted(msg)
 	case sessionLoadFailedMsg:
 		if msg.seq != m.sessionLoad.seq {
 			// A newer load (or leaving the session) superseded this one.
@@ -1280,6 +1286,7 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if cmd := m.setSessionMessagesWithBusy(msgs, msg.dispatchBusy); cmd != nil {
 			cmds = append(cmds, cmd)
 		}
+		m.loadInterrupted(msg.interrupted)
 		cmds = append(cmds, m.scheduleMemRelease())
 		// The nested agent transcripts are read now, after the transcript
 		// is up, and attached when they land.
@@ -2300,6 +2307,10 @@ func replayDispatchReports(items []chat.MessageItem, msgs []*message.Message, bu
 			dispatch.MarkDispatchRunning()
 			return
 		}
+		if ok && state.CallID == callID && state.Interrupted {
+			dispatch.MarkDispatchInterrupted()
+			return
+		}
 		dispatch.MarkDispatchReported()
 	})
 }
@@ -2469,6 +2480,15 @@ func (m *UI) appendSessionMessage(msg message.Message) tea.Cmd {
 			}
 		} else {
 			m.lastUserMessageTime = msg.CreatedAt
+		}
+		if recovery := msg.Recovery(); recovery != nil {
+			m.pending.expected = nil
+			m.applyRecovery(*recovery)
+		} else if expected := m.pending.expected; len(expected) > 0 && !msg.HasSubAgentReport() {
+			// Stored without picking the work up, as another window might have.
+			m.pending.expected = nil
+			m.showInterrupted(expected)
+			cmds = append(cmds, m.fetchInterrupted(msg.SessionID))
 		}
 		items := chat.ExtractMessageItems(m.com.Styles, &msg, nil, m.com.Workspace.WorkingDir())
 		m.chat.AppendMessages(items...)
@@ -4780,7 +4800,7 @@ func (m *UI) ShortHelp() []key.Binding {
 				k.Chat.PageDown,
 				k.Chat.Copy,
 			)
-			if m.pillsExpanded && hasIncompleteTodos(m.session.Todos) && m.promptQueue.Shown() > 0 {
+			if m.pillsExpanded && len(m.pillSections()) > 1 {
 				binds = append(binds, k.Chat.PillLeft)
 			}
 		}
@@ -4958,7 +4978,7 @@ func (m *UI) FullHelp() [][]key.Binding {
 					k.Chat.ClearHighlight,
 				},
 			)
-			if m.pillsExpanded && hasIncompleteTodos(m.session.Todos) && m.promptQueue.Shown() > 0 {
+			if m.pillsExpanded && len(m.pillSections()) > 1 {
 				binds = append(binds, []key.Binding{k.Chat.PillLeft})
 			}
 		}
@@ -7619,7 +7639,7 @@ func (m *UI) handleAgentNotification(n notify.Notification) tea.Cmd {
 	case notify.TypeAgentError:
 		// Terminal edge like TypeAgentFinished; fall through to the
 		// busy/queue refresh below.
-		m.endPendingTurn(n.SessionID)
+		cmds = append(cmds, m.endPendingTurn(n.SessionID))
 	case notify.TypeReAuthenticate:
 		return m.handleReAuthenticate(n.ProviderID)
 	case notify.TypeAWSSSOAuth:
@@ -7758,6 +7778,7 @@ func (m *UI) newSession() tea.Cmd {
 	m.chat.ClearMessages()
 	m.pillsExpanded = false
 	m.pillsAutoExpanded = false
+	m.interrupted = nil
 	m.promptQueue.Reset()
 	m.promptQueueCheckedAt = time.Now()
 	m.invalidateBusyCaches()
@@ -8166,35 +8187,4 @@ func renderLogo(t *styles.Styles, compact, hyper bool, width int) string {
 		Width:        width,
 		Hyper:        hyper,
 	})
-}
-
-// markDispatchRunning puts the dispatch item for this label back into its
-// working state after its subagent was reopened with a follow-up. A label
-// can be reused, and only its latest dispatch is the one reopened.
-func (m *UI) markDispatchRunning(label string) {
-	if label == "" {
-		return
-	}
-	for i := m.chat.Len() - 1; i >= 0; i-- {
-		item, ok := m.chat.MessageItemAt(i).(*chat.AgentToolMessageItem)
-		if ok && item.DispatchLabel() == label {
-			item.MarkDispatchRunning()
-			break
-		}
-	}
-	m.animClock.frozen = false
-}
-
-// markDispatchReported stops the spinner on the agent_dispatch item that
-// launched the subagent with this label.
-func (m *UI) markDispatchReported(label string) {
-	if label == "" {
-		return
-	}
-	for i := range m.chat.Len() {
-		item, ok := m.chat.MessageItemAt(i).(*chat.AgentToolMessageItem)
-		if ok && item.DispatchLabel() == label {
-			item.MarkDispatchReported()
-		}
-	}
 }

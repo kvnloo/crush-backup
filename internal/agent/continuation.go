@@ -96,6 +96,7 @@ func (c SessionAgentCall) modelPrompt() string {
 func (c SessionAgentCall) continueAs(kind continuationKind) SessionAgentCall {
 	c.continuation.kind = kind
 	c.Report = nil
+	c.storePrompt, c.recovery = nil, nil
 	return c
 }
 
