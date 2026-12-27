@@ -163,7 +163,7 @@ func FormatTodosList(sty *styles.Styles, todos []session.Todo, inProgressIcon st
 		if todo.Status == session.TodoStatusInProgress && todo.ActiveForm != "" {
 			text = todo.ActiveForm
 		}
-		line := prefix + textStyle.Render(text)
+		line := prefix + textStyle.Render(strings.Join(strings.Fields(text), " "))
 		line = ansi.Truncate(line, width, "…")
 
 		lines = append(lines, line)
