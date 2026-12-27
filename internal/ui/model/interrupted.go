@@ -30,7 +30,7 @@ func interruptedPill(count int, short bool, t *styles.Styles) string {
 // interruptedList says what the next message does with each item. Names line
 // up, and shorten before the outcomes do.
 func interruptedList(items []message.InterruptedWork, planMode bool, t *styles.Styles, width int) string {
-	const indent, gap = 4, 2
+	const indent, gap = 2, 2
 	icons, outcomes := make([]string, len(items)), make([]string, len(items))
 	outcomeWidth, nameWidth := 0, 0
 	for i, item := range items {
@@ -49,7 +49,7 @@ func interruptedList(items []message.InterruptedWork, planMode bool, t *styles.S
 	for i, item := range items {
 		name := ansi.Truncate(chat.RenderWorkLabel(t, item.Label, item.IsJob()), nameWidth, "…")
 		name = lipgloss.NewStyle().Width(nameWidth + gap).Render(name)
-		lines[i] = ansi.Truncate("  "+icons[i]+" "+name+t.Pills.HelpText.Render(outcomes[i]), max(0, width), "…")
+		lines[i] = ansi.Truncate(icons[i]+" "+name+t.Pills.HelpText.Render(outcomes[i]), max(0, width), "…")
 	}
 	return lipgloss.JoinVertical(lipgloss.Left, lines...)
 }
