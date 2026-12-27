@@ -95,6 +95,11 @@ type SessionAgentCall struct {
 	// the transcript only when delivered, so it lands where the model
 	// reads it. Prompt is still what the model reads for it.
 	Report *message.SubAgentReport
+	// storePrompt wraps storing the prompt to settle interrupted work with it.
+	// It is nil for calls the user did not send.
+	storePrompt func(ctx context.Context, store func(*message.Recovery) error) error
+	// recovery is stored with the prompt.
+	recovery *message.Recovery
 	// Model is the large model the options below were built for. Run pins
 	// an unset one to the current model on entry.
 	Model            Model
@@ -149,6 +154,8 @@ type SessionAgentCall struct {
 	// stepLimit, when non-nil, is set once the turn has used its MaxSteps
 	// budget. It is a pointer so it survives continuations of the call.
 	stepLimit *atomic.Bool
+	// keeper, when non-nil, decides when the run started by this call is over.
+	keeper runKeeper
 	// handedOver, when non-nil, is called once the call is queued or running.
 	handedOver func()
 	// continuation is set when Crush queued this call again on its own.
@@ -991,7 +998,19 @@ func (a *sessionAgent) runTurn(ctx, genCtx context.Context, call SessionAgentCal
 	// Add the user message to the session. The context sent ahead of the
 	// prompt is stored with it so later requests replay the same text.
 	modelContext := hostContextPrompt(call.HostContext) + notesPrompt(a.takeNotes(call.SessionID))
-	_, err = a.createUserMessage(ctx, call, modelContext)
+	store := func(recovery *message.Recovery) error {
+		if recovery != nil {
+			call.recovery = recovery
+			modelContext += recovery.PromptText()
+		}
+		_, err := a.createUserMessage(ctx, call, modelContext)
+		return err
+	}
+	if call.storePrompt != nil {
+		err = call.storePrompt(ctx, store)
+	} else {
+		err = store(nil)
+	}
 	if err != nil {
 		return turnOutcome{err: err}
 	}
@@ -1013,6 +1032,7 @@ func (a *sessionAgent) runTurn(ctx, genCtx context.Context, call SessionAgentCal
 	a.fireTurnHook(genCtx, call, hooks.Event{Name: hooks.EventTurnStart})
 
 	var stepMessages []fantasy.Message
+	var early *earlyCalls
 	var foldedPromptInsertions []foldedPromptInsertion
 	var shouldSummarize bool
 	// stepsSeen counts this stream's completed steps against MaxSteps.
@@ -1069,7 +1089,7 @@ func (a *sessionAgent) runTurn(ctx, genCtx context.Context, call SessionAgentCal
 			// Use latest tools (updated by SetTools when MCP tools
 			// change), filtered for the session's channel and minus MCP
 			// servers disabled for this repository.
-			prepared.Tools = reportToolStarts(a.filterDisabledMCPTools(
+			prepared.Tools, early = reportToolStarts(a.filterDisabledMCPTools(
 				callContext,
 				withoutMCPServers(filterToolsForChannel(a.tools.Copy(), call.Channel, a.mcp.GetStates()), foreignMCP),
 			), startToolCall)
@@ -1240,6 +1260,7 @@ func (a *sessionAgent) runTurn(ctx, genCtx context.Context, call SessionAgentCal
 				Finished:         true,
 			}
 			currentAssistant.AddToolCall(toolCall)
+			early.add(tc)
 			// Use parent ctx instead of genCtx to ensure the update succeeds
 			// even if the request is canceled mid-stream
 			return a.messages.Update(ctx, *currentAssistant)
@@ -1372,6 +1393,7 @@ func (a *sessionAgent) runTurn(ctx, genCtx context.Context, call SessionAgentCal
 	}
 
 	call.continuation.stepsTaken += stepsSeen
+	call.continuation.joined = call.continuation.joined || todos.joined
 	// next is this call queued again, when Crush has to go on by itself.
 	var next *SessionAgentCall
 
@@ -1410,7 +1432,7 @@ func (a *sessionAgent) runTurn(ctx, genCtx context.Context, call SessionAgentCal
 			compactionBlocked = true
 			slog.Info("PreCompact hook blocked compaction", "session_id", call.SessionID)
 		case compactErr != nil:
-			return turnOutcome{err: compactErr, assistant: currentAssistant, completedTools: completedToolCalls.Copy()}
+			return turnOutcome{err: compactErr, assistant: currentAssistant, completedTools: completedToolCalls.Copy(), stepsTaken: call.continuation.stepsTaken, joined: call.continuation.joined}
 		case midTask:
 			next = new(call.resumeAfterCompaction(compactedOnFirstStep))
 		}
@@ -1429,7 +1451,7 @@ func (a *sessionAgent) runTurn(ctx, genCtx context.Context, call SessionAgentCal
 
 	if err != nil {
 		err = a.failTurn(ctx, call, currentAssistant, err)
-		return turnOutcome{err: err, assistant: currentAssistant, completedTools: completedToolCalls.Copy()}
+		return turnOutcome{err: err, assistant: currentAssistant, completedTools: completedToolCalls.Copy(), stepsTaken: call.continuation.stepsTaken, joined: call.continuation.joined}
 	}
 
 	if currentAssistant != nil && next == nil && call.stepLimit != nil && outOfSteps {
@@ -1440,6 +1462,8 @@ func (a *sessionAgent) runTurn(ctx, genCtx context.Context, call SessionAgentCal
 		assistant:      currentAssistant,
 		sessionTitle:   currentSession.Title,
 		completedTools: completedToolCalls.Copy(),
+		stepsTaken:     call.continuation.stepsTaken,
+		joined:         call.continuation.joined,
 		continued:      next != nil,
 	}
 }
@@ -1526,7 +1550,7 @@ func (a *sessionAgent) createUserMessage(ctx context.Context, call SessionAgentC
 			Parts: []message.ContentPart{*call.Report},
 		})
 	}
-	parts := []message.ContentPart{message.TextContent{Text: call.modelPrompt(), Hidden: call.HiddenUserMessage, Context: modelContext}}
+	parts := []message.ContentPart{message.TextContent{Text: call.modelPrompt(), Hidden: call.HiddenUserMessage, Context: modelContext, Recovery: call.recovery}}
 	var attachmentParts []message.ContentPart
 	for _, attachment := range call.Attachments {
 		attachmentParts = append(attachmentParts, message.BinaryContent{Path: attachment.FilePath, MIMEType: attachment.MimeType, Data: attachment.Content})
