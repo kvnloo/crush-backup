@@ -25,7 +25,7 @@ type authRefresh struct {
 
 // retryOptions configures withRetryModel.
 type retryOptions struct {
-	onRetry       func(err *fantasy.Error, delay time.Duration)
+	onRetry       func(err error, delay time.Duration)
 	onAuthRefresh func(context.Context, *fantasy.Error) error
 }
 
@@ -33,7 +33,7 @@ type retryOptions struct {
 type retryOption func(*retryOptions)
 
 // withRetryNotice reports each retry before it waits.
-func withRetryNotice(fn func(err *fantasy.Error, delay time.Duration)) retryOption {
+func withRetryNotice(fn func(err error, delay time.Duration)) retryOption {
 	return func(o *retryOptions) { o.onRetry = fn }
 }
 
@@ -96,7 +96,7 @@ func (m retryModel) Stream(ctx context.Context, req *fantasy.Request) iter.Seq2[
 			var refused *refusedError
 			if errors.As(streamErr, &refused) && refused.IsRetryable() {
 				if m.opts.onRetry != nil {
-					m.opts.onRetry(nil, defaultRetryInitial)
+					m.opts.onRetry(streamErr, defaultRetryInitial)
 				}
 				if !waitRetry(ctx, defaultRetryInitial) {
 					yield(fantasy.Event{}, ctx.Err())
@@ -146,7 +146,7 @@ func (m retryModel) policy(auth *authRefresh) fantasy.RetryPolicy {
 				delay = defaultRetryInitial << (r.Attempt - 1)
 			}
 			if m.opts.onRetry != nil {
-				m.opts.onRetry(fe, delay)
+				m.opts.onRetry(r.Err, delay)
 			}
 			if r.Delay <= 0 && !waitRetry(ctx, delay) {
 				return nil
@@ -200,12 +200,15 @@ func setSystem(req *fantasy.Request, promptPrefix, system string) {
 }
 
 // logRetryWarning logs a retry with the readable parts of the error.
-func logRetryWarning(err *fantasy.Error, delay time.Duration) {
+func logRetryWarning(err error, delay time.Duration) {
 	fields := []any{"retry_delay", delay.String()}
 	if err != nil {
-		fields = append(fields, "kind", err.Kind.String(), "status_code", err.Status)
-		if err.Message != "" {
-			fields = append(fields, "message", err.Message)
+		fields = append(fields, "error", err)
+		if fe, ok := errors.AsType[*fantasy.Error](err); ok {
+			fields = append(fields, "kind", fe.Kind.String(), "status_code", fe.Status)
+			if fe.Message != "" {
+				fields = append(fields, "message", fe.Message)
+			}
 		}
 	}
 	slog.Warn("Provider request failed, retrying", fields...)
