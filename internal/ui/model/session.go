@@ -256,12 +256,10 @@ func (m *UI) loadNestedTranscriptsCmd(msgs []message.Message) tea.Cmd {
 // nested transcripts of the applied load are being read, so it can be
 // replayed once they land.
 func (m *UI) bufferChildSessionEvent(event pubsub.Event[message.Message]) {
-	if !m.sessionLoad.nestedPending {
+	if !m.sessionLoad.nestedPending || m.com == nil || m.com.Workspace == nil {
 		return
 	}
-	// Only events with tool calls or results change nested tools; see
-	// handleChildSessionMessage.
-	if len(event.Payload.ToolCalls()) == 0 && len(event.Payload.ToolResults()) == 0 {
+	if _, _, ok := m.com.Workspace.ParseAgentToolSessionID(event.Payload.SessionID); !ok {
 		return
 	}
 	m.sessionLoad.childEvents = append(m.sessionLoad.childEvents, event)
@@ -279,17 +277,19 @@ func (m *UI) applyNestedTranscripts(msg nestedTranscriptsMsg) tea.Cmd {
 	}
 	events := m.sessionLoad.childEvents
 	m.finishSessionLoad()
+	m.nestedTranscripts = msg.transcripts
 
-	items := make([]chat.MessageItem, 0, m.chat.Len())
-	for i := range m.chat.Len() {
-		if item := m.chat.MessageItemAt(i); item != nil {
+	main := m.mainChatView()
+	items := make([]chat.MessageItem, 0, main.Len())
+	for i := range main.Len() {
+		if item := main.MessageItemAt(i); item != nil {
 			items = append(items, item)
 		}
 	}
 	m.loadNestedToolCalls(items, msg.transcripts)
 	for _, item := range items {
 		if _, ok := item.(chat.NestedToolContainer); ok {
-			m.chat.UpdateNestedToolIDs(item.ID())
+			main.UpdateNestedToolIDs(item.ID())
 		}
 	}
 
@@ -299,8 +299,8 @@ func (m *UI) applyNestedTranscripts(msg nestedTranscriptsMsg) tea.Cmd {
 			cmds = append(cmds, cmd)
 		}
 	}
-	if m.chat.Follow() {
-		m.chat.ScrollToBottom()
+	if main.Follow() {
+		main.ScrollToBottom()
 	}
 	return tea.Batch(cmds...)
 }
