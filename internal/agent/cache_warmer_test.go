@@ -2,13 +2,17 @@ package agent
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"testing"
 	"time"
 
 	"charm.land/fantasy/v2"
 	fantasyagent "charm.land/fantasy/v2/agent"
+	"charm.land/fantasy/v2/api/messages"
+	"charm.land/fantasy/v2/fantasytest"
 	"github.com/charmbracelet/crush/internal/config"
+	"github.com/charmbracelet/crush/internal/csync"
 	"github.com/stretchr/testify/require"
 )
 
@@ -167,22 +171,79 @@ func TestCacheWarmerOmitsTemperature(t *testing.T) {
 	require.Equal(t, int(cacheWarmMaxOutputTokens), reqs[0].MaxTokens)
 }
 
-func TestCacheWarmerSendsSameToolsAsStep(t *testing.T) {
-	model := textModel("ok")
-	spec := fantasyagent.Tool{Name: "sleep", Run: (&sleepTool{}).run}.Spec()
-	warmer := &cacheWarmer{
-		model:     model,
-		messages:  []fantasy.Message{fantasy.User("hello")},
-		tools:     []fantasy.ToolSpec{spec},
-		warmEvery: time.Millisecond,
-	}
-
-	warmer.warm(t.Context())
+// A warm only helps when the prefix it sends is the one the step sent, down
+// to the cache breakpoints, so this compares the two on the wire.
+func TestCacheWarmerSendsSamePrefixAsStep(t *testing.T) {
+	t.Setenv("CRUSH_DISABLE_ANTHROPIC_CACHE", "")
+	env := testEnv(t)
+	warmed := make(chan struct{})
+	model := &fantasytest.Fake{Reply: func(_ context.Context, n int, _ *fantasy.Request) fantasytest.Turn {
+		switch n {
+		case 0:
+			return toolCallTurn("wait", "{}")
+		case 1:
+			close(warmed)
+		}
+		return textTurn("done")
+	}}
+	wait := fantasyagent.NewTool("wait", "Waits for the warm request.", func(ctx context.Context, _ struct{}) (string, error) {
+		select {
+		case <-warmed:
+			return "ok", nil
+		case <-time.After(10 * time.Second):
+			return "", errors.New("no warm request was sent")
+		}
+	})
+	sa := testSessionAgent(env, model, textModel("title"), "the system prompt", textTool("first", "a"), wait).(*sessionAgent)
+	sa.cfg = config.NewTestStore(&config.Config{
+		Options:   &config.Options{CacheWarming: true, CacheWarmingInterval: ptr(1)},
+		Providers: csync.NewMap[string, config.ProviderConfig](),
+	})
+	sess, err := env.sessions.Create(t.Context(), "s")
+	require.NoError(t, err)
+	large := sa.Model()
+	large.SystemPromptPrefix = "the prefix"
+	_, err = sa.Run(t.Context(), SessionAgentCall{SessionID: sess.ID, Prompt: "go", Model: large})
+	require.NoError(t, err)
 
 	reqs := model.Requests()
-	require.Len(t, reqs, 1)
-	require.Len(t, reqs[0].Tools, 1)
-	require.Equal(t, "sleep", reqs[0].Tools[0].Name)
+	require.Len(t, reqs, 3, "step, warm, step")
+	step, err := messages.NewRequest(&reqs[0], nil)
+	require.NoError(t, err)
+	warm, err := messages.NewRequest(&reqs[1], nil)
+	require.NoError(t, err)
+	require.Equal(t, step.System, warm.System)
+	require.Equal(t, step.Tools, warm.Tools)
+	require.Equal(t, step.Messages, warm.Messages)
+
+	require.Len(t, step.System, 2)
+	require.Nil(t, step.System[0].CacheControl)
+	require.NotNil(t, step.System[1].CacheControl, "the system prompt ends a cached prefix")
+	require.Len(t, step.Tools, 2)
+	require.Nil(t, step.Tools[0].CacheControl)
+	require.NotNil(t, step.Tools[1].CacheControl)
+}
+
+func TestCacheHintsCanBeTurnedOff(t *testing.T) {
+	t.Setenv("CRUSH_DISABLE_ANTHROPIC_CACHE", "1")
+	env := testEnv(t)
+	model := textModel("done")
+	sa := testSessionAgent(env, model, textModel("title"), "the system prompt")
+	sess, err := env.sessions.Create(t.Context(), "s")
+	require.NoError(t, err)
+	_, err = sa.Run(t.Context(), SessionAgentCall{SessionID: sess.ID, Prompt: "go"})
+	require.NoError(t, err)
+	require.Len(t, model.Requests()[0].System, 1)
+	require.Nil(t, model.Requests()[0].System[0].Cache)
+}
+
+// The system prompt is part of the cached prefix, and often most of it.
+func TestNewCacheWarmerCountsSystemPrompt(t *testing.T) {
+	t.Parallel()
+	const budget = 2000
+	system := strings.Repeat("x", cacheWarmThinkingBreakEven*(budget+1)*cacheWarmCharsPerToken)
+	hello := []fantasy.Message{fantasy.User("hello")}
+	require.NotNil(t, newCacheWarmer(Model{Model: textModel("ok")}, system, "", hello, nil, thinkingOpts(budget), nil, time.Minute))
 }
 
 func TestCacheWarmerSendsSessionHeaders(t *testing.T) {

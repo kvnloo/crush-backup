@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"charm.land/fantasy/v2"
+	"charm.land/fantasy/v2/api/messages"
 
 	"github.com/charmbracelet/crush/internal/agent/notify"
 	"github.com/charmbracelet/crush/internal/compaction"
@@ -69,14 +70,14 @@ func (a *sessionAgent) summarizeManually(ctx context.Context, model Model, sessi
 	return preview, err
 }
 
-// withoutAnthropicThinking returns a copy of opts with reasoning off.
+// withoutAnthropicThinking returns opts with thinking off when the Messages
+// API serves the request; other APIs keep their reasoning settings.
 // With its signed thinking stripped, a region cut inside a tool loop would end
 // on an assistant turn that thinking requires to open with a thinking block.
 func withoutAnthropicThinking(opts ProviderOptions) ProviderOptions {
-	if opts.Reasoning == nil {
-		return opts
+	if opts.API == messages.API {
+		opts.Reasoning = nil
 	}
-	opts.Reasoning = nil
 	return opts
 }
 
@@ -288,7 +289,17 @@ func (a *sessionAgent) runSummarize(ctx context.Context, largeModel Model, sessi
 	setSystem(summaryReq, systemPromptPrefix, promptOrBuiltin(a.prompts, "summary"))
 	summaryReq.Messages = append(slices.Clone(aiMsgs), fantasy.User(summaryPromptText))
 
-	summaryModel := withRetryModel(ctx, largeModel, withAuthRefresh(onAuthRefresh))
+	onRetry := func(err error, delay time.Duration) {
+		logRetryWarning(err, delay)
+		// The retried checkpoint starts over, so what the failed attempt
+		// wrote must not lead it.
+		summaryMessage.ResetStreamedContent()
+		progress.written = 0
+		if updateErr := a.messages.Update(ctx, summaryMessage); updateErr != nil {
+			slog.Error("Failed to reset the checkpoint on retry", "error", updateErr)
+		}
+	}
+	summaryModel := withRetryModel(ctx, largeModel, withRetryNotice(onRetry), withAuthRefresh(onAuthRefresh))
 	var acc fantasy.Accumulator
 	var streamErr error
 	for ev, evErr := range summaryModel.Stream(ctx, summaryReq) {
@@ -299,6 +310,7 @@ func (a *sessionAgent) runSummarize(ctx context.Context, largeModel Model, sessi
 		acc.Add(ev)
 		switch ev.Kind {
 		case fantasy.EventTextDelta:
+			summaryMessage.FinishThinking()
 			summaryMessage.AppendContent(ev.Delta)
 			if note := progress.advance(len(ev.Delta)); note != "" {
 				a.publishSummarizing(sessionID, currentSession.Title, false, note)

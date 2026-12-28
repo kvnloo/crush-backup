@@ -59,6 +59,12 @@ func newCacheWarmer(model Model, system, promptPrefix string, messages []fantasy
 		return nil
 	}
 
+	var prefix fantasy.Request
+	setSystem(&prefix, promptPrefix, system)
+	if cacheHintsEnabled() {
+		markLastPartCached(prefix.System)
+	}
+
 	// The thinking config is part of the cached prefix, so the warm call
 	// must send the exact same provider options as the real request. In
 	// manual thinking mode max_tokens must exceed budget_tokens, so the warm
@@ -68,23 +74,10 @@ func newCacheWarmer(model Model, system, promptPrefix string, messages []fantasy
 	maxOutputTokens := int(cacheWarmMaxOutputTokens)
 	if budget := thinkingBudget(providerOptions); budget > 0 {
 		maxOutputTokens = int(budget) + 1
-		if estimatePromptTokens(messages, tools) < cacheWarmThinkingBreakEven*int64(maxOutputTokens) {
+		if estimatePromptTokens(prefix.System, messages, tools) < cacheWarmThinkingBreakEven*int64(maxOutputTokens) {
 			return nil
 		}
 	}
-	req := &fantasy.Request{
-		Model:     model.modelID(),
-		MaxTokens: maxOutputTokens,
-		Header:    headerMap(headers),
-	}
-	if promptPrefix != "" {
-		req.System = append(req.System, fantasy.TextPart(promptPrefix))
-	}
-	if system != "" {
-		req.System = append(req.System, fantasy.TextPart(system))
-	}
-	providerOptions.apply(req)
-	systemParts := req.System
 	warmTools := make([]fantasy.ToolSpec, 0, len(tools))
 	for _, t := range tools {
 		spec := t.Spec()
@@ -100,10 +93,10 @@ func newCacheWarmer(model Model, system, promptPrefix string, messages []fantasy
 	return &cacheWarmer{
 		model:           model.latest(),
 		modelID:         model.modelID(),
-		system:          systemParts,
+		system:          prefix.System,
 		messages:        cloneFantasyMessages(messages),
 		tools:           warmTools,
-		header:          req.Header,
+		header:          headerMap(headers),
 		options:         providerOptions,
 		maxOutputTokens: maxOutputTokens,
 		warmEvery:       warmEvery,
@@ -112,9 +105,13 @@ func newCacheWarmer(model Model, system, promptPrefix string, messages []fantasy
 }
 
 // estimatePromptTokens approximates the cached prefix size of a request
-// using a chars/4 heuristic over the serialized messages and tools.
-func estimatePromptTokens(messages []fantasy.Message, tools []fantasyagent.Tool) int64 {
+// using a chars/4 heuristic over the serialized system prompt, messages and
+// tools.
+func estimatePromptTokens(system []fantasy.Part, messages []fantasy.Message, tools []fantasyagent.Tool) int64 {
 	var chars int
+	if data, err := json.Marshal(system); err == nil {
+		chars += len(data)
+	}
 	if data, err := json.Marshal(messages); err == nil {
 		chars += len(data)
 	}
