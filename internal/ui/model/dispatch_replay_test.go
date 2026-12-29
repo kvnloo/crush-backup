@@ -72,7 +72,7 @@ func TestQueuedReportSettlesItsDispatch(t *testing.T) {
 	m.chat.AppendMessages(item, other)
 
 	report := message.SubAgentReport{Label: "akiko-bugs", Output: "all good"}
-	m.applyPromptQueue(promptQueueMsg{forSession: "s1", gen: m.promptQueueGen, prompts: []string{"pw hunter2", report.PromptText()}})
+	m.applyPromptQueue(promptQueueMsg{forSession: "s1", gen: m.promptQueueGen, prompts: queuedTexts("pw hunter2", report.PromptText())})
 
 	status, ok := item.DispatchStatus()
 	require.True(t, ok)
